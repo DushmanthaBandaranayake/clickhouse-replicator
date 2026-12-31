@@ -124,7 +124,7 @@ public class Engine {
             if (!table.isReady() && table.mayRetry()) {
                 startTask(table, table::prepare, table::setupFailed);
             } else if (table.syncDue(profile)) {
-                startTask(table, () -> table.sync(profile.syncEvery()), table::syncFailed);
+                startTask(table, table::sync, table::syncFailed);
             }
         }
         startCopies(profile);

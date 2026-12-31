@@ -90,13 +90,17 @@ journalctl -u clickhouse-replicator -f
 
 ### 5. Open the dashboard
 
-It listens on `127.0.0.1:8080` of the server it runs on, and has no login. From your own computer, use a tunnel and open <http://localhost:8080>:
+The dashboard is a web page that the replicator serves itself. You open it in the browser on your own computer; the server needs no desktop.
+
+It has no login, so by default only the server itself can reach it, on port 8080. From your own computer, open a tunnel, leave it open, and go to <http://localhost:8080>:
 
 ```bash
-ssh -L 8080:localhost:8080 DESTINATION_HOST
+ssh -L 8080:localhost:8080 USER@DESTINATION_HOST
 ```
 
-To open it to your network instead, set `server.address: 0.0.0.0`. Anyone who can reach it can then pause the replicator and start checks.
+In PuTTY, the same is under *Connection > SSH > Tunnels*: source port `8080`, destination `localhost:8080`, *Add*.
+
+To open it to your network instead, set `server.address: 0.0.0.0`, restart the service, and go to `http://DESTINATION_HOST:8080`. Anyone who can reach that port can then pause the replicator, change the load profile and start checks, but not change any data.
 
 ## Load profiles
 
@@ -136,7 +140,7 @@ Everything goes into `application.yml` next to the jar. [deploy/application.exam
 
 1. **Plan.** The source counts rows per minute of event time (the first date/time column of the sort key). From that, the table is cut into chunks of about 5 million rows, and the plan is saved.
 2. **Copy.** Each chunk is streamed, compressed, into a scratch table on the destination, and counted on both sides. Then it is moved into the real table, which does not copy the data again.
-3. **Follow.** Every `syncEvery`, rows whose `__insertTime` falls between the last cut-off and a new one become new chunks. After a downtime, this simply covers more time. Parts of the source table that are older than the last cut-off are skipped, so this stays cheap on a table with billions of rows.
+3. **Follow.** Every `syncEvery`, rows whose `__insertTime` falls between the last cut-off and a new one become new chunks. Each range includes its start and excludes its end, so rows with the same `__insertTime` always stay together. After a downtime, this simply covers more time. Parts of the source table that are older than the last cut-off are skipped, so this stays cheap on a table with billions of rows.
 4. **Check.** Both sides are compared by hour, or by partition for small tables: either by row count, or by a checksum over every column of every row. Whatever differs is copied again.
 
 If the replicator dies while a chunk is being moved, the next run removes that chunk's rows from the destination and copies it again, so nothing is lost or doubled.

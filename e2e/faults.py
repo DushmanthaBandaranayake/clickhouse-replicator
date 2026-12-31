@@ -13,7 +13,7 @@ must not show anything but reading.
 import collections, os, random, re, signal, socket, sys, threading, time, urllib.parse
 import common
 
-args = common.arguments(__doc__, 38000)
+args = common.arguments(__doc__, 21000)
 args.add_argument("--seed", type=int, default=int(time.time()))
 args.add_argument("--limit", type=int, default=150, help="seconds after which the test fails if some faults have not happened yet")
 args = args.parse_args()

@@ -8,7 +8,7 @@ updates, TTL, finding and repairing damage, load profiles, outages and restarts,
 import os, sys, time
 import common
 
-args = common.arguments(__doc__, 39000).parse_args()
+args = common.arguments(__doc__, 22000).parse_args()
 lab = common.Lab(args)
 source, destination = lab.source, lab.destination
 failed = []
@@ -42,12 +42,12 @@ def transferred():
 
 
 COLUMNS = {"e2e.big": "timestamp, pair, price, note", "e2e.small": "timestamp, id, status", "e2e.expiring": "timestamp, id",
-           "e2e.by_day": "day, id, value", "e2e.keyless": "id, tags", "e2e.mapped": "timestamp, a, b, c, dropped", "e2e.occupied": "timestamp, id"}
+           "e2e.by_day": "day, id, value", "e2e.keyless": "id, tags", "e2e.mapped": "timestamp, a, b, c, dropped", "e2e.occupied": "timestamp, id", "e2e.same_time": "timestamp, id"}
 VALUES = {"e2e.big": "{time}, ['EURUSD', 'GBPUSD'][1 + rand(1) % 2], rand64(2) / 1e12, if(rand(3) % 4 = 0, NULL, hex(rand64(4)))",
           "e2e.small": "{time}, number, 'NEW'", "e2e.expiring": "{time}, number", "e2e.by_day": "toDate({time}), number, rand(1)",
-          "e2e.keyless": "rand64(1), [NULL, toString(rand(2))]", "e2e.mapped": "{time}, rand(1), hex(rand(2)), rand(3) / 7, 'x'", "e2e.occupied": "{time}, number"}
+          "e2e.keyless": "rand64(1), [NULL, toString(rand(2))]", "e2e.mapped": "{time}, rand(1), hex(rand(2)), rand(3) / 7, 'x'", "e2e.occupied": "{time}, number", "e2e.same_time": "{time}, 1"}
 SAME = {"e2e.mapped": "toUnixTimestamp64Micro(__insertTime), timestamp, toUInt64(a), b, c"}
-CREATED = ["e2e.big", "e2e.small", "e2e.expiring", "e2e.by_day", "e2e.keyless"]
+CREATED = ["e2e.big", "e2e.small", "e2e.expiring", "e2e.by_day", "e2e.keyless", "e2e.same_time"]
 DAY = 86400
 
 
@@ -61,6 +61,7 @@ def configuration(overwrite=()):
             "tables": [{"name": table, "overwriteExisting": table in overwrite, **({"insertTimeColumn": "created"} if table == "e2e.keyless" else {})} for table in COLUMNS],
             "profiles": {"test": {"parallelChunks": 3, "sourceThreads": 2, "syncEvery": "1s", "checks": "NONE"},
                          "slow": {"parallelChunks": 3, "sourceThreads": 1, "syncEvery": "1s", "checks": "NONE", "maxMBps": 1},
+                         "rare": {"parallelChunks": 3, "sourceThreads": 2, "syncEvery": "1h", "checks": "NONE"},
                          "off": {"backfill": False, "syncEvery": "0s", "checks": "NONE"}}}
 
 
@@ -75,6 +76,7 @@ try:
     source.query(f"CREATE TABLE e2e.expiring (timestamp DateTime, {insert_time}, id UInt64) ENGINE = MergeTree ORDER BY timestamp TTL timestamp + toIntervalHour(3)")
     source.query(f"CREATE TABLE e2e.by_day (day Date, {insert_time}, id UInt64, value UInt32) ENGINE = MergeTree ORDER BY (day, id)")
     source.query("CREATE TABLE e2e.keyless (id UInt64, created DateTime DEFAULT now(), tags Array(Nullable(String))) ENGINE = MergeTree ORDER BY id")
+    source.query(f"CREATE TABLE e2e.same_time (timestamp DateTime, {insert_time}, id UInt8) ENGINE = MergeTree ORDER BY timestamp")
     source.query(f"CREATE TABLE e2e.mapped (timestamp DateTime, {insert_time}, a UInt32, b String, c Float64, dropped String) ENGINE = MergeTree ORDER BY timestamp")
     destination.query(f"CREATE TABLE e2e.mapped (c Float64, extra String DEFAULT 'x', a UInt64, b String, {insert_time}, timestamp DateTime) ENGINE = MergeTree ORDER BY (a, timestamp)")
     for server in (source, destination):
@@ -83,12 +85,13 @@ try:
     source.query("SYSTEM STOP MERGES e2e.expiring")  # keeps the expired rows on this side
     insert("e2e.big", 300_000, 20 * DAY), insert("e2e.small", 50_000, 5 * DAY), insert("e2e.expiring", 60_000, 4 * 3600)
     insert("e2e.by_day", 200_000, 40 * DAY), insert("e2e.keyless", 30_000), insert("e2e.mapped", 90_000, 10 * DAY), insert("e2e.occupied", 5_000)
+    insert("e2e.same_time", 200_000, 6000)
 
     print("--- Dry run")
     dry_run = replicator.run("--check")
     output = dry_run.communicate(timeout=60)[0]
     check("a problem with one table fails the dry run", dry_run.returncode == 1 and "FAILED  e2e.occupied" in output and "overwriteExisting" in output, output)
-    check("the other tables pass", output.count("OK      e2e.") == 6, output)
+    check("the other tables pass", output.count("OK      e2e.") == 7, output)
     check("the dry run changes nothing", destination.query("SELECT count() FROM system.tables WHERE database IN ('e2e', 'replicator')") == "2")
 
     print("--- Initial copy")
@@ -129,6 +132,29 @@ try:
     status = replicator.wait_until_quiet()
     check("the permission has no effect after the first run", not any("_replaced_" in e["message"] for e in status["events"]) and all_same(["e2e.occupied"]))
 
+    print("--- Rows with the same insert time")
+    check("one large insert is cut into chunks by event time", int(source.query("SELECT max(c) FROM (SELECT count() AS c FROM e2e.same_time GROUP BY __insertTime)")) >= 100_000
+          and int(destination.query("SELECT uniqExact(number) FROM replicator.chunks WHERE table = 'e2e.same_time' AND kind = 'INITIAL'")) >= 5)
+    # Three rows for every microsecond of two seconds, two of them completely identical. Wherever a cut falls, it hits three rows.
+    began = int(source.query("SELECT toUnixTimestamp64Micro(now64(6))")) + 5_000_000
+    end = began + 2_000_000
+    source.query(f"""INSERT INTO e2e.same_time (timestamp, __insertTime, id)
+        SELECT now(), fromUnixTimestamp64Micro(toInt64({began} + intDiv(number, 3))), number % 2 FROM numbers(6000000)""")
+    replicator.wait_for("the end of these two seconds", lambda s: int(destination.query("SELECT max(inserted_to) FROM replicator.chunks WHERE table = 'e2e.same_time'")) > end)
+    replicator.wait_until_quiet()
+    cuts = destination.query(f"SELECT DISTINCT inserted_to FROM replicator.chunks WHERE table = 'e2e.same_time' AND inserted_to >= {began} AND inserted_to < {end}").split()
+    at_cuts = destination.query(f"SELECT count() FROM e2e.same_time WHERE toUnixTimestamp64Micro(__insertTime) IN ({', '.join(cuts) or 0})")
+    wrong = destination.query(f"""SELECT count(), countIf(n < 3), countIf(n > 3) FROM (SELECT count() AS n FROM e2e.same_time
+        WHERE __insertTime >= fromUnixTimestamp64Micro({began}) AND __insertTime < fromUnixTimestamp64Micro({end}) GROUP BY __insertTime)""")
+    check("cuts right at rows with the same insert time neither lose nor double any", cuts and int(at_cuts) == 3 * len(cuts) and wrong == "2000000\t0\t0" and all_same(["e2e.same_time"]),
+          f"{len(cuts)} cuts, {at_cuts} rows there; insert times, with too few rows, with too many: {wrong}")
+    check("without needing a repair", replicator.table("e2e.same_time")["lastCheck"] is None)
+    source.query("INSERT INTO e2e.same_time SELECT now() - 5000, (SELECT min(__insertTime) FROM e2e.same_time), 1 FROM numbers(1000)")
+    replicator.wait_until_quiet()
+    late = not all_same(["e2e.same_time"])
+    result = compare_now("e2e.same_time", "COUNTS")
+    check("the rest of an insert that shows up too late is found by a check", late and result["different"] == 1 and result["unresolved"] == 0 and all_same(["e2e.same_time"]), result)
+
     print("--- Updates")
     for table, change in (("small", "status = 'DONE' WHERE id % 1000 = 7"), ("big", "price = price + 1 WHERE cityHash64(timestamp) % 1000 = 7")):
         source.query(f"ALTER TABLE e2e.{table} UPDATE {change}")
@@ -138,6 +164,18 @@ try:
     result = compare_now("e2e.big", "FULL")
     check("a full check corrects them", result["different"] > 0 and result["unresolved"] == 0 and all_same(["e2e.big"]), result)
     check("nothing is waiting any more", not replicator.table("e2e.big")["updatesPending"])
+    # ClickHouse numbers the updates of a table. The numbers start again when the table is rebuilt.
+    number = "SELECT max(toUInt64OrZero(extract(mutation_id, '[0-9]+'))) FROM system.mutations WHERE database = 'e2e' AND table = 'small'"
+    for _ in range(30):
+        source.query("ALTER TABLE e2e.small UPDATE status = 'NEVER' WHERE 0")
+    replicator.wait_until_quiet()
+    before = int(source.query(number))
+    source.query("CREATE TABLE e2e.small_rebuilt AS e2e.small"), source.query("INSERT INTO e2e.small_rebuilt SELECT * FROM e2e.small")
+    source.query("EXCHANGE TABLES e2e.small AND e2e.small_rebuilt"), source.query("DROP TABLE e2e.small_rebuilt SYNC")
+    source.query("ALTER TABLE e2e.small UPDATE status = 'AFTER' WHERE id % 1000 = 8")
+    replicator.wait_until_quiet()
+    after = int(source.query(number))
+    check("updates are still noticed after the source table was rebuilt", after < before and all_same(["e2e.small"]), f"update numbers {before}, then {after}")
 
     print("--- Damage on the destination")
     hour = "toStartOfHour(timestamp) = toStartOfHour(now() - toIntervalHour({}))"
@@ -170,7 +208,10 @@ try:
     replicator.press("pause", paused="false")
     time.sleep(4)
     check("a profile can stop copying as well", destination.query("SELECT count() FROM e2e.small") == before)
-    replicator.press("profile", name="slow")
+    replicator.press("profile", name="rare")
+    replicator.press("retry", table="e2e.big")
+    time.sleep(1.5)
+    replicator.press("profile", name="slow")  # its interval applies at once, although the last one said an hour
     insert("e2e.big", 400_000, 6 * DAY)
     replicator.wait_for("transfer", lambda s: any(t["active"] and t["name"] == "e2e.big" for t in s["tables"]))
     time.sleep(1)

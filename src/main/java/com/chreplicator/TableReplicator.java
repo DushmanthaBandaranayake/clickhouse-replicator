@@ -8,7 +8,6 @@ import com.chreplicator.Copier.Comparison;
 import com.chreplicator.Planner.Bucket;
 import com.chreplicator.Planner.Part;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -66,7 +65,8 @@ final class TableReplicator {
     private volatile String problem;
     private volatile boolean blocked;
     private volatile long retryAt;
-    private volatile long nextSync;
+    private volatile long lastSync;
+    private volatile long syncRetryAt;
     /** Failures of preparing or synchronizing in a row. */
     private volatile int failures;
     private volatile long sourceRows;
@@ -74,13 +74,16 @@ final class TableReplicator {
     private volatile boolean checking;
     private volatile long checkRetryAt;
     private volatile int checkFailures;
-    private volatile long latestUpdate;
     /** A plan that may or may not have reached the ledger. It is saved again, as a new one would cover the same rows twice. */
     private volatile List<Chunk> unsavedPlan;
 
     // Guarded by this
     private final List<Chunk> open = new ArrayList<>();
     private final List<Ledger.Check> checks = new ArrayList<>();
+    /** The latest update on the source that the last sync found. */
+    private long latestUpdate;
+    /** False once a comparison of contents has begun after that, as this looks for the latest update itself. */
+    private boolean latestUpdateIsNews;
     private long copiedUpTo;
     private long rowsCopied;
     private long initialRows;
@@ -255,7 +258,8 @@ final class TableReplicator {
     }
 
     synchronized boolean syncDue(Profile profile) {
-        if (!ready || profile.syncEvery().isZero() || System.currentTimeMillis() < nextSync) {
+        long due = Math.max(lastSync + profile.syncEvery().toMillis(), syncRetryAt);  // a new profile counts from the last time, too
+        if (!ready || profile.syncEvery().isZero() || System.currentTimeMillis() < due) {
             return false;
         }
         // A small table can only be checked while nothing is open, so new rows have to wait for a check that is due.
@@ -264,25 +268,27 @@ final class TableReplicator {
         return !checkFirst && open.stream().noneMatch(chunk -> chunk.kind == Kind.LIVE && chunk.failures == 0);
     }
 
-    /** Plans the rows that were inserted since the last time, and looks for updates of older ones. */
-    void sync(Duration interval) {
+    /** Looks for updates of older rows, and plans the rows that were inserted since the last time. */
+    void sync() {
+        long update = readLatestUpdate();
         long from;
         synchronized (this) {
+            latestUpdate = update;
+            latestUpdateIsNews = true;
             from = copiedUpTo;
         }
         long to = cutOff();
         if (to > from) {
             plan(Kind.LIVE, from, to);
         }
-        latestUpdate = readLatestUpdate();
         sourceRows = countSourceRows();
-        nextSync = System.currentTimeMillis() + interval.toMillis();
+        lastSync = System.currentTimeMillis();
         problem = null;
         failures = 0;
     }
 
     void syncFailed(Throwable e) {
-        nextSync = System.currentTimeMillis() + retryDelay(++failures) * 1000;
+        syncRetryAt = System.currentTimeMillis() + retryDelay(++failures) * 1000;
         report(e);
     }
 
@@ -420,7 +426,8 @@ final class TableReplicator {
 
     synchronized void retryNow() {
         retryAt = 0;
-        nextSync = 0;
+        lastSync = 0;
+        syncRetryAt = 0;
         checkRetryAt = 0;
         open.forEach(chunk -> chunk.retryAt = 0);
     }
@@ -472,8 +479,10 @@ final class TableReplicator {
         return pair.samePartitions && (pair.timeColumn == null || sourceRows <= config.smallTableRows());
     }
 
+    /** The number may also be lower than the last one: counting starts again when the source table is created anew. */
     private synchronized boolean updatesPending() {
-        return latestUpdate > checks.stream().mapToLong(Ledger.Check::lastUpdate).max().orElse(0);
+        long compared = checks.stream().filter(check -> !check.kind().equals("COUNTS")).mapToLong(Ledger.Check::lastUpdate).reduce(0, (older, newer) -> newer);
+        return latestUpdateIsNews && latestUpdate != compared;
     }
 
     /** Seconds since the last check of this kind, or of any kind if empty. */
@@ -484,9 +493,15 @@ final class TableReplicator {
 
     /** Compares the table with the source and copies again whatever differs. */
     void check(Checks kind) {
+        boolean small = isSmall();
+        boolean full = small || kind == Checks.FULL;
+        boolean wasNews;
+        synchronized (this) {
+            wasNews = latestUpdateIsNews;
+            latestUpdateIsNews = wasNews && !full;
+        }
+        boolean done = false;
         try {
-            boolean small = isSmall();
-            boolean full = small || kind == Checks.FULL;
             long update = readLatestUpdate();
             Checks request = requestedCheck;
             Ledger.Check result = small ? checkPartitions(update) : checkHours(full, request != null, update);
@@ -504,8 +519,12 @@ final class TableReplicator {
                 requestedCheck = null;  // otherwise another kind was requested in the meantime
             }
             checkFailures = 0;
+            done = true;
             report(result, small);
         } finally {
+            synchronized (this) {
+                latestUpdateIsNews |= wasNews && !done;
+            }
             checking = false;
         }
     }

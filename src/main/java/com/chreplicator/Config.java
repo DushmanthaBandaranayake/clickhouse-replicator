@@ -37,8 +37,9 @@ public record Config(
 
     /** Used if application.yml has no schedule. It is not in the default application.yml, because Spring would mix up both lists. */
     private static final List<Rule> DEFAULT_SCHEDULE = List.of(
-            new Rule("weekend", "MON-SUN", "FRI 17:00", "SUN 17:00"),
-            new Rule("peak", "MON-FRI", "03:00", "12:00"));
+            // The forex market closes and opens at 17:00 in New York: at 05:00 or 06:00 in Singapore, depending on daylight saving.
+            new Rule("weekend", "MON-SUN", "SAT 06:00", "MON 05:00"),
+            new Rule("peak", "MON-FRI", "08:00", "20:00"));
 
     public Config {
         checkAddress("source.url", source);

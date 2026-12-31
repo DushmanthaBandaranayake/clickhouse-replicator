@@ -111,7 +111,7 @@ A profile says how hard the replicator may work. The schedule picks one by time;
 | `syncEvery` | how often new rows are fetched; 0 = not at all | 1h | 15m | 15m |
 | `checks` | comparisons that may start: `NONE`, `COUNTS` or `FULL` | NONE | COUNTS | FULL |
 
-By default, *weekend* is Friday 17:00 to Sunday 17:00, *peak* is Monday to Friday 03:00 to 12:00, both New York time, and *offpeak* is the rest. Change this under `schedule`.
+By default, *peak* is Monday to Friday 08:00 to 20:00, *weekend* is Saturday 06:00 to Monday 05:00, both Singapore time, and *offpeak* is the rest. Change this under `schedule`. The weekend covers the hours in which the forex market is closed all year: it closes and opens at 17:00 in New York, which is 05:00 or 06:00 in Singapore, depending on daylight saving.
 
 - Each parallel chunk needs about 1.5 GB of memory in ClickHouse on the destination server while it is written.
 - To make the initial copy start at once at full speed, choose "Always weekend" on the dashboard.

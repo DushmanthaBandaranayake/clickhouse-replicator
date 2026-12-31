@@ -46,8 +46,8 @@ replicator:
       syncEvery: 15m
       checks: FULL            # also compares the contents of every row
 
-  timezone: America/New_York  # for the times below
+  timezone: Asia/Singapore    # for the times below
   schedule:                   # the first rule that matches wins; times need the quotes
-    - { profile: weekend, from: "FRI 17:00", to: "SUN 17:00" }
-    - { profile: peak, days: MON-FRI, from: "03:00", to: "12:00" }
+    - { profile: weekend, from: "SAT 06:00", to: "MON 05:00" }      # the forex market is closed
+    - { profile: peak, days: MON-FRI, from: "08:00", to: "20:00" }
   defaultProfile: offpeak     # at all other times

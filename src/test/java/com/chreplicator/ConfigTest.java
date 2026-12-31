@@ -11,6 +11,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +52,37 @@ class ConfigTest {
         assertThat(config.profiles().get("peak").maxMBps()).isEqualTo(10);
         assertThat(config.profiles().get("peak").syncEvery()).isEqualTo(Duration.ofHours(1));
         assertThat(config.profiles()).containsKeys("offpeak", "weekend");
+    }
+
+    @Test
+    void defaultScheduleKeepsThePeakHoursInSingapore() {
+        Schedule schedule = new Schedule(load(MINIMAL));
+        String[][] expected = {  // 2026-06-01 is a Monday
+                {"2026-06-01T04:59", "weekend"}, {"2026-06-01T05:00", "offpeak"}, {"2026-06-01T07:59", "offpeak"}, {"2026-06-01T08:00", "peak"},
+                {"2026-06-05T19:59", "peak"}, {"2026-06-05T20:00", "offpeak"}, {"2026-06-06T05:59", "offpeak"}, {"2026-06-06T06:00", "weekend"},
+                {"2026-06-07T12:00", "weekend"}};
+        for (String[] each : expected) {
+            assertThat(schedule.profileAt(LocalDateTime.parse(each[0]).atZone(ZoneId.of("Asia/Singapore")).toInstant())).as(each[0]).isEqualTo(each[1]);
+        }
+    }
+
+    /** Clocks change in New York, where trading stops on Friday and starts again on Sunday at 17:00, but not in Singapore. */
+    @Test
+    void defaultWeekendIsFreeOfTradingAllYear() {
+        Schedule schedule = new Schedule(load(MINIMAL));
+        Instant start = Instant.parse("2026-01-01T00:00:00Z");
+        for (Instant time = start; time.isBefore(start.plus(Duration.ofDays(365))); time = time.plus(Duration.ofMinutes(15))) {
+            ZonedDateTime newYork = time.atZone(ZoneId.of("America/New_York"));
+            boolean trading = switch (newYork.getDayOfWeek()) {
+                case FRIDAY -> newYork.getHour() < 17;
+                case SATURDAY -> false;
+                case SUNDAY -> newYork.getHour() >= 17;
+                default -> true;
+            };
+            if (trading) {
+                assertThat(schedule.profileAt(time)).as("profile at %s", newYork).isNotEqualTo("weekend");
+            }
+        }
     }
 
     @Test

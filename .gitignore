@@ -7,5 +7,9 @@ __pycache__/
 application.yml
 !src/main/resources/application.yml
 
+# Written by startup-ch-replicator.sh
+logs/
+replicator.pid
+
 # The built program; it is only in the zip file
 *.jar

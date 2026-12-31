@@ -54,23 +54,22 @@ If ClickHouse refuses `CREATE USER`, your own user lacks the right to manage use
 
 ### 2. Install
 
-`java -version` has to report 21 or newer. If `java` is not at `/usr/bin/java`, change `ExecStart` in the service file. If you do not have `clickhouse-replicator.jar`, build it with `mvn package` and take it from `target/`.
+The server needs Java 21 or newer; check with `java -version`. Put this folder on it, for example as `/opt/clickhouse-replicator`:
 
 ```bash
-sudo useradd --system --home-dir /opt/clickhouse-replicator --create-home clickhouse-replicator
-sudo cp clickhouse-replicator.jar /opt/clickhouse-replicator/
-sudo cp deploy/application.example.yml /opt/clickhouse-replicator/application.yml
-sudo chown clickhouse-replicator /opt/clickhouse-replicator/application.yml
-sudo chmod 600 /opt/clickhouse-replicator/application.yml     # it contains the passwords
+cd /opt/clickhouse-replicator
+cp deploy/application.example.yml application.yml
+chmod 600 application.yml     # it contains the passwords
 ```
 
-Edit `/opt/clickhouse-replicator/application.yml`: the source's address, the passwords and the list of tables.
+Edit `application.yml`: the source's address, the passwords and the list of tables.
+
+If `clickhouse-replicator.jar` is not in the folder, build it with `mvn package` and copy it there from `target/`.
 
 ### 3. Do a dry run
 
 ```bash
-cd /opt/clickhouse-replicator
-sudo -u clickhouse-replicator java -jar clickhouse-replicator.jar --check
+java -jar clickhouse-replicator.jar --check
 ```
 
 This changes nothing. It reports for each table whether it can be replicated, and what would happen on the first run.
@@ -79,14 +78,16 @@ This changes nothing. It reports for each table whether it can be replicated, an
 
 **If a destination table already has rows**, the replicator refuses to touch it until you set `overwriteExisting: true` for that table. On the first run, the rows are then moved to a table named like `outright_price_replaced_20261231113000`, which you can drop when you no longer need it. Later runs do not repeat this, even if the setting stays. If those rows are as new as the ones on the source, the replicator still refuses, because the servers might be mixed up. In that case, empty the table yourself.
 
-### 4. Start the service
+### 4. Start it
 
 ```bash
-sudo cp deploy/clickhouse-replicator.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now clickhouse-replicator
-journalctl -u clickhouse-replicator -f
+./startup-ch-replicator.sh      # runs in the background, also after you log out
+./shutdown-ch-replicator.sh     # the next start continues where this one stopped
 ```
+
+If it cannot start, the script says why. The log is `logs/replicator.log`. If Linux answers "Permission denied", run `chmod +x *.sh` once.
+
+After a reboot or a crash you have to start it again. To have Linux do that, [run it as a service](#run-it-as-a-service).
 
 ### 5. Open the dashboard
 
@@ -100,7 +101,23 @@ ssh -L 8080:localhost:8080 USER@DESTINATION_HOST
 
 In PuTTY, the same is under *Connection > SSH > Tunnels*: source port `8080`, destination `localhost:8080`, *Add*.
 
-To open it to your network instead, set `server.address: 0.0.0.0`, restart the service, and go to `http://DESTINATION_HOST:8080`. Anyone who can reach that port can then pause the replicator, change the load profile and start checks, but not change any data.
+To open it to your network instead, set `server.address: 0.0.0.0`, restart the replicator, and go to `http://DESTINATION_HOST:8080`. Anyone who can reach that port can then pause the replicator, change the load profile and start checks, but not change any data.
+
+## Run it as a service
+
+systemd then starts the replicator when the server boots, and again if it crashes. It runs as a user of its own, who needs to own the folder:
+
+```bash
+./shutdown-ch-replicator.sh     # in case it is running
+sudo useradd --system --home-dir /opt/clickhouse-replicator clickhouse-replicator
+sudo chown -R clickhouse-replicator /opt/clickhouse-replicator
+sudo cp deploy/clickhouse-replicator.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now clickhouse-replicator
+journalctl -u clickhouse-replicator -f
+```
+
+Change the service file first if the folder is not `/opt/clickhouse-replicator` or `java` is not at `/usr/bin/java`. From then on, use `sudo systemctl start clickhouse-replicator` and `stop` in place of the two scripts.
 
 ## Load profiles
 
@@ -165,11 +182,13 @@ If the replicator dies while a chunk is being moved, the next run removes that c
 | `replicator_chunks_failing > 0` for 30 minutes | copying keeps failing |
 | `replicator_differences_unresolved > 0` | a check found differences and could not repair them |
 
-**Add a table:** add it to `tables` and restart the service.
+**Add a table:** add it to `tables` and restart the replicator.
 
-**Change columns:** stop the service, change the table on both servers, and start it again. Columns are matched by name. Columns that exist on only one side are left out, and the dashboard says so.
+**Install a new version:** stop the replicator, replace `clickhouse-replicator.jar`, and start it again.
 
-**Copy a table again from the start:** stop the service, run this on the destination, set `overwriteExisting: true` for the table, and start the service. The previous copy is kept in another table. Drop that one to free the disk space; its name is on the dashboard and in the log.
+**Change columns:** stop the replicator, change the table on both servers, and start it again. Columns are matched by name. Columns that exist on only one side are left out, and the dashboard says so.
+
+**Copy a table again from the start:** stop the replicator, run this on the destination, set `overwriteExisting: true` for the table, and start it again. The previous copy is kept in another table. Drop that one to free the disk space; its name is on the dashboard and in the log.
 
 ```sql
 ALTER TABLE replicator.chunks DELETE WHERE table = 'pae.outright_price' SETTINGS mutations_sync = 1;
@@ -185,7 +204,7 @@ ALTER TABLE replicator.chunks DELETE WHERE table = 'pae.outright_price' SETTINGS
 - While a large table is repaired, the rows of the affected hours are missing for a moment. Small tables are swapped in one step.
 - Materialized views on the destination tables do not see the rows, because these arrive by moving partitions.
 - A TTL on a single column (as opposed to the whole table) can cause needless repairs, as the two servers clear such values at different times.
-- Nothing else should write to the replicated tables on the destination, because checks would undo it. If you want to work with the destination instead of the source, for example after a failure, stop the service first.
+- Nothing else should write to the replicated tables on the destination, because checks would undo it. If you want to work with the destination instead of the source, for example after a failure, stop the replicator first.
 - Run only one replicator per destination.
 
 ## Development
@@ -194,6 +213,7 @@ ALTER TABLE replicator.chunks DELETE WHERE table = 'pae.outright_price' SETTINGS
 mvn package                                                 # builds target/clickhouse-replicator.jar and runs the unit tests
 python3 e2e/features.py --clickhouse /usr/bin/clickhouse    # every feature once
 python3 e2e/faults.py --clickhouse /usr/bin/clickhouse      # copying while things go wrong
+python3 e2e/scripts.py                                       # the start and stop scripts
 ```
 
-Both end-to-end tests take two to three minutes and start two ClickHouse servers of their own, with data in a temporary directory. `faults.py` kills the replicator and both servers, cuts transfers, and loses or delays requests and answers, while rows are inserted and updated. At the end, both sides must hold exactly the same rows.
+The first two end-to-end tests take two to three minutes and start two ClickHouse servers of their own, with data in a temporary directory. `faults.py` kills the replicator and both servers, cuts transfers, and loses or delays requests and answers, while rows are inserted and updated. At the end, both sides must hold exactly the same rows.

@@ -1,4 +1,4 @@
-# Copy this file to /opt/clickhouse-replicator/application.yml and adjust it.
+# Copy this file to application.yml next to clickhouse-replicator.jar and adjust it.
 # Everything that is not set here keeps the default shown in the README.
 
 server:

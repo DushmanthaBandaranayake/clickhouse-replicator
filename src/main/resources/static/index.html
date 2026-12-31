@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClickHouse replicator</title>
+<style>
+:root {
+  color-scheme: light;
+  --plane: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --line: #e7e7e7; --axis: #c2c2c2;
+  --accent: #257de0; --track: #cce3fd; --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --plane: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --line: #303030; --axis: #474747;
+    --accent: #338ced; --track: #0e3d7e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--plane); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 48px; display: grid; gap: 16px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0; }
+h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.spacer { flex: 1; }
+.muted { color: var(--ink-2); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; }
+button, select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 5px 10px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--ink-2); }
+button:focus-visible, select:focus-visible, summary:focus-visible, svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+label { display: inline-flex; align-items: center; gap: 8px; }
+
+.status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+.status svg { width: 16px; height: 16px; flex: none; }
+.problem { overflow-wrap: anywhere; }
+
+.top { display: grid; gap: 16px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tile .value { font-size: 28px; font-weight: 600; line-height: 1.2; margin: 4px 0 2px; }
+.meter { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+.meter > div { height: 100%; border-radius: 4px; background: var(--accent); }
+
+figure { margin: 0; position: relative; }
+figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin-bottom: 8px; }
+#chart { display: block; width: 100%; height: 170px; }
+#chart text { font-size: 12px; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+#tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 8px; white-space: nowrap; }
+details { margin-top: 8px; }
+summary { cursor: pointer; color: var(--ink-2); }
+
+.scroll { overflow-x: auto; }
+.detail { position: sticky; left: 0; max-width: min(100%, calc(100vw - 76px)); margin-bottom: 4px; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 500; color: var(--ink-2); white-space: nowrap; }
+th, td { padding: 10px 12px; vertical-align: top; }
+thead tr, tbody { border-bottom: 1px solid var(--line); }
+tbody:last-child { border-bottom: 0; }
+th:first-child, td:first-child { padding-left: 0; }
+th:last-child, td:last-child { padding-right: 0; }
+.number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td .meter { margin-top: 6px; width: 130px; }
+td.actions { white-space: nowrap; }
+td.actions button { padding: 3px 8px; margin-right: 4px; }
+tr.details td { padding-top: 0; }
+tr.details button { margin-top: 6px; }
+.active { color: var(--ink-2); }
+#events { list-style: none; margin: 8px 0 0; padding: 0; }
+#events li { display: grid; grid-template-columns: 96px 170px 1fr; gap: 2px 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+#events time { white-space: nowrap; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+#events .problem { grid-column: 3; }
+#offline { border-color: var(--critical); }
+[hidden] { display: none !important; }
+@media (max-width: 760px) {
+  .top { grid-template-columns: 1fr; }
+  #events li { grid-template-columns: 96px 1fr; }
+  #events .problem { grid-column: 1 / -1; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>ClickHouse replicator</h1>
+    <span id="overall" class="status" role="status"></span>
+    <span class="spacer"></span>
+    <label>Load profile <select id="profile"></select></label>
+    <button id="pause" type="button"></button>
+  </header>
+  <div class="muted" id="limits"></div>
+  <div class="card" id="offline" hidden></div>
+  <div class="card problem" id="problem" hidden></div>
+
+  <section class="top" aria-label="Summary">
+    <div class="card tile"><div class="muted">Furthest behind the source</div><div class="value" id="lag">–</div><div class="muted" id="lagTable"></div></div>
+    <div class="card tile"><div class="muted">Initial copy</div><div class="value" id="initial">–</div><div class="muted" id="eta"></div></div>
+    <div class="card tile"><div class="muted">Transfer rate now</div><div class="value" id="rate">–</div><div class="muted" id="rateLimit"></div></div>
+  </section>
+
+  <figure class="card">
+    <figcaption><h2>Transfer rate, last hour</h2><span class="muted">MB/s, compressed</span></figcaption>
+    <svg id="chart" tabindex="0" role="img" aria-label="Transfer rate over the last hour. Use the left and right arrow keys to read single values."></svg>
+    <div id="tip" hidden></div>
+    <details><summary>Show as table</summary><div class="scroll"><table><thead><tr><th>Five minutes from</th><th class="number">Average MB/s</th></tr></thead><tbody id="rateRows"></tbody></table></div></details>
+  </figure>
+
+  <section class="card">
+    <h2>Tables</h2>
+    <div class="scroll"><table id="tables">
+      <thead><tr><th>Table</th><th>Status</th><th class="number">Behind</th><th class="number">Rows on source</th><th>Initial copy</th><th>Last check</th><th>Compare now</th></tr></thead>
+    </table></div>
+  </section>
+
+  <section class="card">
+    <h2>Events</h2>
+    <ul id="events"></ul>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(child => child != null));
+  return node;
+};
+const svg = (tag, attributes, ...children) => {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+};
+
+const full = new Intl.NumberFormat("en-US");
+const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const rows = n => n < 100000 ? full.format(n) : compact.format(n);
+const time = (ms, seconds) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: seconds ? "2-digit" : undefined });
+const rate = value => value < 10 ? value.toFixed(1) : Math.round(value).toString();
+const duration = s => {
+  if (s < 60) return Math.round(s) + " s";
+  if (s < 3600) return Math.round(s / 60) + " min";
+  const [big, small, bigUnit, smallUnit] = s < 86400 ? [3600, 60, "h", "min"] : [86400, 3600, "d", "h"];
+  const rest = Math.round(s % big / small);
+  return Math.floor(s / big) + " " + bigUnit + (rest ? " " + rest + " " + smallUnit : "");
+};
+
+const ICONS = {
+  good: ["--good", "M3 8.5l3.2 3.2L13 5"],
+  busy: ["--accent", "M8 2.5v11M3.8 9.5L8 13.5l4.2-4"],
+  warning: ["--warning", "M8 2.2L14.5 13.5H1.5zM8 6.5v3.2M8 11.6v.1"],
+  critical: ["--critical", "M4 4l8 8M12 4l-8 8"],
+  paused: ["--ink-2", "M5.5 3.5v9M10.5 3.5v9"],
+};
+const status = (kind, text) => el("span", { className: "status" },
+  svg("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" },
+    svg("path", { d: ICONS[kind][1], fill: "none", stroke: `var(${ICONS[kind][0]})`, "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round" })), text);
+
+const STATES = {
+  UP_TO_DATE: ["good", "Up to date"], COPYING: ["busy", "Copying new rows"], INITIAL_COPY: ["busy", "Initial copy"],
+  CHECKING: ["busy", "Comparing with source"], STARTING: ["busy", "Starting"], RETRYING: ["warning", "Retrying"], BLOCKED: ["critical", "Needs your attention"],
+};
+
+const meter = (done, total) => {
+  const percent = total ? 100 * done / total : 100;
+  const bar = el("div", { className: "meter", role: "progressbar", ariaValueNow: Math.floor(percent), ariaValueMin: 0, ariaValueMax: 100, ariaLabel: "Initial copy" }, el("div"));
+  bar.firstChild.style.width = percent + "%";
+  return bar;
+};
+// 100% only when nothing is left
+const percent = (done, total) => done >= total ? "100%" : done === 0 ? "0%" : Math.min(99.9, 100 * done / total).toFixed(1) + "%";
+
+async function post(action, parameters) {
+  const answer = await fetch("api/" + action + "?" + new URLSearchParams(parameters), { method: "POST", headers: { "X-Replicator": "1" } });
+  if (!answer.ok) alert("That did not work: " + await answer.text());
+  await refresh();
+}
+
+const button = (table, text, action) => el("button", { type: "button", id: table.name + ": " + text, textContent: text, onclick: action });
+
+function check(table, kind) {
+  if (kind === "FULL" && table.sourceRows > 50e6 &&
+      !confirm(`This reads every column of ${table.name} on both servers. With ${compact.format(table.sourceRows)} rows, that loads the source for a while. Start it?`)) return;
+  post("check", { table: table.name, kind });
+}
+
+function lastCheck(check) {
+  if (!check) return el("span", { className: "muted", textContent: "Not yet" });
+  const remaining = check.unresolved > 0 || check.extraRows > 0;
+  const what = check.unresolved > 0 ? "Differences remain" : check.extraRows > 0 ? rows(check.extraRows) + " extra rows"
+    : check.different > 0 ? "Differences repaired" : check.kind === "FULL" ? "Identical" : "Same row counts";
+  return el("div", {}, status(remaining ? "warning" : "good", what),
+    el("div", { className: "muted", textContent: duration(Math.max(0, Date.now() / 1000 - check.finishedAt)) + " ago" }));
+}
+
+function tableRow(table) {
+  const [kind, label] = STATES[table.state];
+  const details = [];
+  if (table.problem) details.push(el("div", { className: "problem", textContent: table.problem }));
+  for (const chunk of table.active) {
+    const text = `${chunk.step || "starting"}: ${rows(chunk.plannedRows)} ${chunk.description}, ${rows(Math.round(chunk.bytes / 1e6))} MB in ${duration(chunk.seconds)}`;
+    details.push(el("div", { className: "active", textContent: text[0].toUpperCase() + text.slice(1) }));
+  }
+  if (table.updatesPending) details.push(el("div", { className: "muted", textContent: "Rows were updated on the source. The next comparison of contents will copy them again." }));
+  for (const warning of table.warnings) details.push(el("div", { className: "muted problem", textContent: warning }));
+  const behind = el("td", { className: "number" });
+  if (table.lag == null) behind.textContent = "–";
+  else if (table.lagTooHigh) behind.append(status("critical", duration(table.lag)));
+  else behind.textContent = duration(table.lag);
+  const actions = el("td", { className: "actions" });
+  if (table.lag != null) actions.append(button(table, "Row counts", () => check(table, "COUNTS")), button(table, "Contents", () => check(table, "FULL")));
+  const state = el("td", {}, status(kind, label));
+  if (table.state === "RETRYING" || table.state === "BLOCKED") details.push(button(table, "Retry now", () => post("retry", { table: table.name })));
+  return el("tbody", {}, el("tr", {}, el("td", {}, el("strong", { textContent: table.name })), state, behind,
+    el("td", { className: "number", textContent: rows(table.sourceRows) }),
+    el("td", {}, table.lag == null ? "–" : percent(table.initialRowsDone, table.initialRows), table.lag == null ? null : meter(table.initialRowsDone, table.initialRows)),
+    el("td", {}, lastCheck(table.lastCheck)), actions),
+    details.length ? el("tr", { className: "details" }, el("td", { colSpan: 7 }, el("div", { className: "detail" }, ...details))) : null);
+}
+
+function overall(s) {
+  const states = s.tables.map(t => t.state);
+  if (s.problem || states.includes("BLOCKED")) return ["critical", "Needs your attention"];
+  if (s.tables.some(t => t.lagTooHigh)) return ["critical", "Too far behind"];
+  if (s.paused) return ["paused", "Paused"];
+  if (states.includes("RETRYING")) return ["warning", "Having problems, retrying"];
+  if (states.every(x => x === "UP_TO_DATE")) return ["good", "Everything is up to date"];
+  return ["busy", "Working"];
+}
+
+function show(s) {
+  $("overall").replaceChildren(status(...overall(s)));
+  $("pause").textContent = s.paused ? "Resume" : "Pause";
+  $("pause").onclick = () => post("pause", { paused: !s.paused });
+  const select = $("profile");
+  if (document.activeElement !== select) {
+    select.replaceChildren(el("option", { value: "", textContent: s.profile.chosen ? "By schedule" : `By schedule (${s.profile.name})` }),
+      ...s.profiles.map(name => el("option", { value: name, textContent: "Always " + name })));
+    select.value = s.profile.chosen ? s.profile.name : "";
+  }
+  const p = s.profile;
+  $("limits").textContent = [`Now: ${p.name}`, `${p.parallelChunks} ${p.parallelChunks === 1 ? "chunk" : "chunks"} at a time`, `${p.sourceThreads} source threads per query`,
+    p.maxMBps ? `at most ${p.maxMBps} MB/s` : "no rate limit", p.backfill ? "initial copy allowed" : "initial copy waits",
+    p.syncSeconds ? `new rows every ${duration(p.syncSeconds)}` : "new rows wait"].join(" · ");
+  $("problem").hidden = !s.problem;
+  $("problem").replaceChildren(status("critical", s.problem || ""));
+
+  const behind = s.tables.filter(t => t.lag != null).sort((a, b) => b.lag - a.lag)[0];
+  $("lag").replaceChildren(!behind ? "–" : behind.lagTooHigh ? status("critical", duration(behind.lag)) : duration(behind.lag));
+  $("lagTable").textContent = behind ? behind.name : "No table is ready yet";
+  const total = s.tables.reduce((sum, t) => sum + t.initialRows, 0);
+  const ready = s.tables.every(t => t.lag != null);
+  $("initial").textContent = !ready && !total ? "–" : s.initialRowsLeft === 0 ? "Done" : percent(total - s.initialRowsLeft, total);
+  $("eta").textContent = s.initialRowsLeft === 0 ? `${rows(total)} rows` : `${rows(s.initialRowsLeft)} rows left` +
+    (s.paused ? ", paused" : !p.backfill ? ", waits for another load profile" : s.initialSecondsLeft != null ? `, about ${duration(s.initialSecondsLeft)}` : "");
+  const now = s.rate.at(-1);
+  $("rate").textContent = (now ? rate(now.megabytesPerSecond) : "0") + " MB/s";
+  $("rateLimit").textContent = p.maxMBps ? `of at most ${p.maxMBps} MB/s` : "no limit in this profile";
+
+  if (!pressed) {
+    const focused = document.activeElement.id;
+    $("tables").replaceChildren($("tables").tHead, ...s.tables.map(tableRow));
+    if (focused) $(focused)?.focus();
+  }
+  $("events").replaceChildren(...s.events.slice(0, 60).map(e => el("li", {}, el("time", { textContent: time(e.time, true) }), el("span", { textContent: e.table }),
+    el("span", { className: "problem" }, e.level === "warning" ? status("warning", "") : null, e.level === "warning" ? " " : null, e.message))));
+  drawRate(s.rate, p.maxMBps, s.time);
+}
+
+const HOUR = 3600e3, LEFT = 44, RIGHT = 12, TOP = 12, BOTTOM = 24;
+let chart = null, selected = null;
+
+function niceMaximum(value) {
+  const power = 10 ** Math.floor(Math.log10(Math.max(value, 1)));
+  return [1, 1.5, 2, 3, 4, 5, 6, 8, 10].map(step => step * power).find(step => step >= value);
+}
+
+function drawRate(samples, limit, now) {
+  const node = $("chart"), width = node.clientWidth, height = node.clientHeight;
+  const highest = Math.max(1, ...samples.map(s => s.megabytesPerSecond));
+  const showLimit = limit > 0 && limit <= highest * 3;
+  const top = niceMaximum(showLimit ? Math.max(highest, limit * 1.05) : highest);
+  const x = t => LEFT + (width - LEFT - RIGHT) * (1 - (now - t) / HOUR);
+  const y = v => TOP + (height - TOP - BOTTOM) * (1 - v / top);
+  const parts = [];
+  for (const value of [0, top / 2, top]) {
+    parts.push(svg("line", { x1: LEFT, x2: width - RIGHT, y1: y(value), y2: y(value), stroke: value ? "var(--line)" : "var(--axis)" }));
+    parts.push(svg("text", { x: LEFT - 8, y: y(value) + 4, "text-anchor": "end" }, String(value)));
+  }
+  for (const minutes of width < 520 ? [60, 30, 0] : [60, 45, 30, 15, 0]) {
+    parts.push(svg("text", { x: x(now - minutes * 60e3), y: height - 6, "text-anchor": minutes === 60 ? "start" : minutes ? "middle" : "end" }, time(now - minutes * 60e3)));
+  }
+  const visible = samples.filter(s => s.time >= now - HOUR);
+  if (visible.length > 1) {
+    const line = visible.map(s => `${x(s.time).toFixed(1)},${y(s.megabytesPerSecond).toFixed(1)}`).join(" L");
+    parts.push(svg("path", { d: `M${x(visible[0].time)},${y(0)} L${line} L${x(visible.at(-1).time)},${y(0)}Z`, fill: "var(--accent)", opacity: 0.1 }));
+    parts.push(svg("path", { d: "M" + line, fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  }
+  if (showLimit) {
+    parts.push(svg("line", { x1: LEFT, x2: width - RIGHT, y1: y(limit), y2: y(limit), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }));
+    parts.push(svg("text", { x: LEFT + 4, y: y(limit) - 5 }, `Limit ${limit} MB/s`));
+  }
+  const cursor = svg("line", { y1: TOP, y2: height - BOTTOM, stroke: "var(--ink-2)", visibility: "hidden" });
+  const dot = svg("circle", { r: 4, fill: "var(--accent)", stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" });
+  node.replaceChildren(...parts, cursor, dot);
+  chart = { visible, x, y, cursor, dot, width };
+  point(selected);
+
+  const groups = new Map();
+  for (const s of visible) {
+    const start = Math.floor(s.time / 300e3) * 300e3;
+    groups.set(start, [...(groups.get(start) || []), s.megabytesPerSecond]);
+  }
+  $("rateRows").replaceChildren(...[...groups].reverse().map(([start, values]) => el("tr", {}, el("td", { textContent: time(start) }),
+    el("td", { className: "number", textContent: rate(values.reduce((a, b) => a + b) / values.length) }))));
+}
+
+/** Marks the sample nearest to this time, or none. */
+function point(at) {
+  selected = at;
+  const show = at != null && chart.visible.length > 0;
+  $("tip").hidden = !show;
+  for (const mark of [chart.cursor, chart.dot]) mark.setAttribute("visibility", show ? "visible" : "hidden");
+  if (!show) return;
+  const sample = chart.visible.reduce((best, s) => Math.abs(s.time - at) < Math.abs(best.time - at) ? s : best);
+  const x = chart.x(sample.time), y = chart.y(sample.megabytesPerSecond);
+  chart.cursor.setAttribute("x1", x); chart.cursor.setAttribute("x2", x);
+  chart.dot.setAttribute("cx", x); chart.dot.setAttribute("cy", y);
+  $("tip").replaceChildren(el("strong", { textContent: rate(sample.megabytesPerSecond) + " MB/s" }), " ", el("span", { className: "muted", textContent: time(sample.time, true) }));
+  const box = $("chart").getBoundingClientRect(), outer = $("chart").parentElement.getBoundingClientRect(), wide = $("tip").offsetWidth;
+  $("tip").style.left = box.left - outer.left + (x + wide + 16 > chart.width ? x - wide - 10 : x + 10) + "px";
+  $("tip").style.top = box.top - outer.top + TOP + "px";
+}
+
+$("chart").addEventListener("pointermove", event => {
+  if (!chart || !chart.visible.length) return;
+  const x = event.clientX - $("chart").getBoundingClientRect().left;
+  point(chart.visible.reduce((best, s) => Math.abs(chart.x(s.time) - x) < Math.abs(chart.x(best.time) - x) ? s : best).time);
+});
+$("chart").addEventListener("pointerleave", () => point(null));
+$("chart").addEventListener("blur", () => point(null));
+$("chart").addEventListener("keydown", event => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (!step || !chart || !chart.visible.length) return;
+  event.preventDefault();
+  const index = chart.visible.findIndex(s => s.time === selected);
+  const next = index < 0 ? chart.visible.length - 1 : Math.min(chart.visible.length - 1, Math.max(0, index + step));
+  point(chart.visible[next].time);
+});
+// The table is drawn anew every time. A button must not vanish while it is being pressed.
+let pressed = false;
+$("tables").addEventListener("pointerdown", () => pressed = true);
+for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => pressed = false);
+$("profile").addEventListener("change", event => { event.target.blur(); post("profile", { name: event.target.value }); });
+
+let lastSeen = null;
+async function refresh() {
+  try {
+    const answer = await fetch("api/status");
+    if (!answer.ok) throw new Error();
+    const s = await answer.json();
+    lastSeen = s.time;
+    $("offline").hidden = true;
+    show(s);
+  } catch (e) {
+    if (e instanceof Error && e.message && !(e instanceof TypeError)) throw e;
+    $("offline").hidden = false;
+    $("offline").replaceChildren(status("critical", "The replicator does not answer." + (lastSeen ? ` This is its state at ${time(lastSeen, true)}.` : "")));
+  }
+}
+(async function loop() {
+  await refresh().catch(console.error);
+  setTimeout(loop, 2000);
+})();
+</script>
+</body>
+</html>

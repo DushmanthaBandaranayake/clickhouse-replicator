@@ -1,0 +1,11 @@
+target/
+.idea/
+*.iml
+__pycache__/
+
+# holds passwords
+application.yml
+!src/main/resources/application.yml
+
+# The built program; it is only in the zip file
+*.jar

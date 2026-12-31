@@ -1,0 +1,19 @@
+[Unit]
+Description=ClickHouse replicator
+Wants=network-online.target
+# ClickHouse need not be up yet: the replicator waits for both servers.
+After=network-online.target clickhouse-server.service
+
+[Service]
+User=clickhouse-replicator
+# application.yml is read from this directory
+WorkingDirectory=/opt/clickhouse-replicator
+ExecStart=/usr/bin/java -Xmx1g -XX:+ExitOnOutOfMemoryError -jar clickhouse-replicator.jar
+Restart=always
+RestartSec=10
+# 143 is how Java ends after a normal stop
+SuccessExitStatus=143
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

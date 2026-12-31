@@ -1,0 +1,39 @@
+# Defaults. Put your own application.yml next to the jar; anything set there replaces the value here.
+
+server:
+  port: 8080
+  address: 127.0.0.1        # 0.0.0.0 opens the dashboard to other machines; it has no login
+
+management.endpoints.web.exposure.include: health,prometheus
+
+spring:
+  application.name: clickhouse-replicator
+  main.banner-mode: "off"
+
+replicator:
+  timezone: America/New_York
+
+  profiles:
+    peak:
+      parallelChunks: 1
+      sourceThreads: 2
+      maxMBps: 50
+      backfill: false
+      syncEvery: 1h
+      checks: NONE
+    offpeak:
+      parallelChunks: 2
+      sourceThreads: 4
+      maxMBps: 200
+      backfill: true
+      syncEvery: 15m
+      checks: COUNTS
+    weekend:
+      parallelChunks: 8
+      sourceThreads: 16
+      maxMBps: 0
+      backfill: true
+      syncEvery: 15m
+      checks: FULL
+
+  defaultProfile: offpeak

@@ -1,0 +1,53 @@
+# Copy this file to /opt/clickhouse-replicator/application.yml and adjust it.
+# Everything that is not set here keeps the default shown in the README.
+
+server:
+  port: 8080
+  address: 127.0.0.1          # use 0.0.0.0 to open the dashboard from other machines; it has no login
+
+replicator:
+  source:
+    url: http://SOURCE_HOST:8123
+    user: replicator              # a user that may only read, see README
+    password: "CHANGE_ME"
+  destination:
+    url: http://localhost:8123    # the replicator runs on the destination server
+    user: replicator
+    password: "CHANGE_ME"
+
+  tables:
+    - name: pae.outright_price
+    # - name: pae.other_table
+    #   overwriteExisting: true       # needed if the destination table already has rows: the first run moves them to another table
+    #   insertTimeColumn: created_at  # if the column filled with now() is not called __insertTime
+    #   timeColumn: trade_date        # only if the table is not sorted or partitioned by a date/time column
+
+  # How hard the replicator may work, and when. You can also switch by hand on the dashboard.
+  profiles:
+    peak:                     # keeps the load on the source low
+      parallelChunks: 1       # chunks copied at the same time, over all tables
+      sourceThreads: 2        # threads per query on the source
+      maxMBps: 50             # limit for all transfers together; 0 = unlimited
+      backfill: false         # no initial copy of old data
+      syncEvery: 1h           # how often new rows are fetched; 0 = not at all
+      checks: NONE            # no comparisons
+    offpeak:
+      parallelChunks: 2
+      sourceThreads: 4
+      maxMBps: 200
+      backfill: true
+      syncEvery: 15m
+      checks: COUNTS          # compares row counts
+    weekend:                  # full speed
+      parallelChunks: 8       # each needs about 1.5 GB of memory on the destination server
+      sourceThreads: 16
+      maxMBps: 0
+      backfill: true
+      syncEvery: 15m
+      checks: FULL            # also compares the contents of every row
+
+  timezone: America/New_York  # for the times below
+  schedule:                   # the first rule that matches wins; times need the quotes
+    - { profile: weekend, from: "FRI 17:00", to: "SUN 17:00" }
+    - { profile: peak, days: MON-FRI, from: "03:00", to: "12:00" }
+  defaultProfile: offpeak     # at all other times

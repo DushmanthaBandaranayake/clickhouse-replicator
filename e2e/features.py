@@ -134,6 +134,7 @@ try:
     replicator.wait_until_quiet(tables=others)
     problem = replicator.table("e2e.occupied")["problem"] or ""
     check("a table with newer rows than the source is never replaced", "mixed up" in problem and destination.query("SELECT count() FROM e2e.occupied") == "778", problem)
+    time.sleep(1 - time.time() % 1)  # so that the replicator looks in the same second in which the rows are inserted
     insert("e2e.occupied")
     replicator.press("retry", table="e2e.occupied")
     replicator.wait_until_quiet()

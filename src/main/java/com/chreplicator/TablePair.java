@@ -86,7 +86,7 @@ final class TablePair {
      */
     void requireNewerSource(ClickHouse sourceServer, ClickHouse destinationServer) {
         String newest = "SELECT toUnixTimestamp64Micro(toDateTime64(max(" + insertColumn.sql() + "), 6)) FROM " + name.sql()
-                + " WHERE " + insertColumn.sql() + " < now()";  // a wrong time in the future says nothing about the age of a table
+                + " WHERE " + insertColumn.sql() + " < now64(6)";  // a wrong time in the future says nothing about the age of a table
         if (destinationServer.number(newest) >= sourceServer.query(newest, Map.of("max_threads", "2")).getFirst().number(0)) {
             throw new SetupException("The rows in the destination table are as new as those on the source, or newer. Are source and destination "
                     + "mixed up in application.yml? If they are right, empty the destination table yourself.");

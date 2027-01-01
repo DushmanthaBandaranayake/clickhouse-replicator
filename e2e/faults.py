@@ -6,9 +6,10 @@ End-to-end test: replicates between two ClickHouse servers while things go wrong
 
 Both servers are reached through proxies that cut transfers, lose requests, lose the answers to statements that were
 carried out, and kill the replicator right before or after such a statement. Meanwhile rows are inserted (some with old
-timestamps), rows are updated, and both servers are killed once. Automatic checks are off for the insert-only table, so
-that nothing hides a lost or doubled row. At the end, all rows on both sides must be the same, and the log of the source
-must not show anything but reading.
+timestamps, some with a wrong insert time), rows are updated, and both servers are killed once. Automatic checks are off
+for the insert-only table, so that nothing hides a lost or doubled row. At the end, all rows on both sides must be the
+same, and the log of the source must not show anything but reading. Only the rows with a wrong insert time may need a
+check to arrive.
 """
 import collections, os, random, re, signal, socket, sys, threading, time, urllib.parse
 import common
@@ -181,6 +182,12 @@ def insert_prices(rows, start, seconds, insert_time=None):
         if(rand(8) % 4 = 0, NULL, 'EBS'), if(rand(9) % 5 = 0, NULL, hex(rand64(10))) FROM numbers({rows})""")
 
 
+def insert_misdated_prices(rows):
+    """Adds rows that the replicator can only find by looking through the whole table."""
+    for wrong in ("toDateTime64('2200-05-01 00:00:00', 6)", "now64(6) + toIntervalDay(3)", "toDateTime64(0, 6)"):
+        insert_prices(rows, f"now64(6) - toIntervalHour({random.randrange(1, 500)})", 86400, wrong)
+
+
 def write(name, pause, action):
     """Repeats an action on the source; it may fail while that server is down."""
     def loop():
@@ -237,6 +244,7 @@ try:
     source.query("""CREATE TABLE e2e.orders (timestamp DateTime64(6), __insertTime DateTime64(6) DEFAULT now64(), id UInt64, status LowCardinality(String), fills UInt32)
         ENGINE = MergeTree PARTITION BY toYYYYMM(timestamp) ORDER BY (timestamp, id)""")
     insert_prices(3_000_000, "now64(6) - toIntervalDay(25)", 25 * 86400, "t")
+    insert_misdated_prices(20_000)
     source.query("INSERT INTO e2e.orders (timestamp, __insertTime, id, status, fills) SELECT now64(6) - toIntervalMinute(number) AS t, t, number, 'NEW', 0 FROM numbers(200000)")
 
     Proxy(args.port + 3, source.port), Proxy(args.port + 4, destination.port)
@@ -247,6 +255,7 @@ try:
     writers = [
         write("insert", 0.3, lambda: insert_prices(random.randrange(1, 20_000), "now64(6)", 1)),
         write("insert late rows", 2, lambda: insert_prices(random.randrange(1, 300), f"now64(6) - toIntervalHour({random.randrange(1, 500)})", 7200)),
+        write("insert misdated rows", 2, lambda: insert_misdated_prices(random.randrange(1, 300))),
         write("merge everything", 7, lambda: source.query("OPTIMIZE TABLE e2e.prices FINAL")),
         write("insert order", 0.5, lambda: source.query(f"INSERT INTO e2e.orders (timestamp, id, status, fills) VALUES (now64(6), {next(order)}, 'NEW', 0)")),
         write("update orders", 2, lambda: source.query(f"ALTER TABLE e2e.orders UPDATE status = 'FILLED', fills = fills + 1 WHERE id % 97 = {random.randrange(97)}")),
@@ -277,8 +286,15 @@ try:
     replicator.process.kill()  # after another start, only what the ledger says counts
     time.sleep(1)
     replicator.wait_until_quiet(60)
-    failed |= not lab.same("e2e.prices")
+    right = "__insertTime BETWEEN toDateTime('2020-01-01 00:00:00') AND now()"
+    failed |= not lab.same("e2e.prices", rows=right)
     failed |= not lab.same("e2e.orders")
+    misdated, different = destination.query(f"SELECT count(), uniqExact(formatRowNoNewline('RowBinary', *)) FROM e2e.prices WHERE NOT ({right})").split()
+    print(f"{misdated} rows with a wrong insert time so far, {different} different ones")
+    failed |= misdated != different or int(misdated) < 60_000
+    replicator.press("check", table="e2e.prices", kind="COUNTS")
+    replicator.wait_for("the check", lambda s: any(t["name"] == "e2e.prices" and t["lastCheck"] and t["state"] == "UP_TO_DATE" for t in s["tables"]))
+    failed |= not lab.same("e2e.prices")
     failed |= not lab.only_read_from_source()
 except SystemExit as e:
     failed = True

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 End-to-end test of what the replicator promises: creating, mapping and overwriting tables, following inserts and
-updates, TTL, finding and repairing damage, load profiles, outages and restarts, and leaving the source alone.
+updates, TTL, finding and repairing damage, wrong insert times, load profiles, outages and restarts, and leaving the
+source alone.
 
     python3 e2e/features.py --clickhouse /usr/bin/clickhouse
 """
-import os, sys, time
+import glob, os, sys, time
 import common
 
 args = common.arguments(__doc__, 22000).parse_args()
@@ -20,10 +21,18 @@ def check(what, ok, detail=None):
         failed.append(what)
 
 
-def insert(table, rows=1000, seconds=3600):
-    """Adds rows with event times spread over the last seconds."""
+def insert(table, rows=1000, seconds=3600, insert_time=None):
+    """Adds rows with event times spread over the last seconds. Without insert_time, the column's default applies."""
     start = f"now64(6) - toIntervalSecond({seconds}) + toIntervalMicrosecond(toInt64(number * {seconds * 1e6 / rows}))"
-    source.query(f"INSERT INTO {table} ({COLUMNS[table]}) SELECT {VALUES[table].format(time=start)} FROM numbers({rows})")
+    column, value = ((INSERT_TIME.get(table, "__insertTime") + ", "), insert_time + ", ") if insert_time else ("", "")
+    source.query(f"INSERT INTO {table} ({column}{COLUMNS[table]}) SELECT {value}{VALUES[table].format(time=start)} FROM numbers({rows})")
+
+
+def insert_misdated(table):
+    """Adds rows whose insert time cannot be right."""
+    for wrong in ("toDateTime64('2200-05-01 00:00:00', 6)", "toDateTime64('2299-12-31 23:59:59.999999', 6)", "now64(6) + toIntervalDay(3)",
+                  "toDateTime64(0, 6)", "toDateTime64('1900-01-01 00:00:00', 6)"):
+        insert(table, 10, 3 * DAY, wrong)
 
 
 def compare_now(table, kind):
@@ -46,6 +55,7 @@ COLUMNS = {"e2e.big": "timestamp, pair, price, note", "e2e.small": "timestamp, i
 VALUES = {"e2e.big": "{time}, ['EURUSD', 'GBPUSD'][1 + rand(1) % 2], rand64(2) / 1e12, if(rand(3) % 4 = 0, NULL, hex(rand64(4)))",
           "e2e.small": "{time}, number, 'NEW'", "e2e.expiring": "{time}, number", "e2e.by_day": "toDate({time}), number, rand(1)",
           "e2e.keyless": "rand64(1), [NULL, toString(rand(2))]", "e2e.mapped": "{time}, rand(1), hex(rand(2)), rand(3) / 7, 'x'", "e2e.occupied": "{time}, number", "e2e.same_time": "{time}, 1"}
+INSERT_TIME = {"e2e.keyless": "created"}
 SAME = {"e2e.mapped": "toUnixTimestamp64Micro(__insertTime), timestamp, toUInt64(a), b, c"}
 CREATED = ["e2e.big", "e2e.small", "e2e.expiring", "e2e.by_day", "e2e.keyless", "e2e.same_time"]
 DAY = 86400
@@ -58,7 +68,7 @@ def all_same(tables):
 def configuration(overwrite=()):
     return {"source": {"url": f"http://127.0.0.1:{source.port}"}, "destination": {"url": f"http://127.0.0.1:{destination.port}"},
             "sourceSettings": {"readonly": "0"}, "safetyLag": "1s", "chunkRows": 40_000, "smallTableRows": 100_000, "schedule": [], "defaultProfile": "test",
-            "tables": [{"name": table, "overwriteExisting": table in overwrite, **({"insertTimeColumn": "created"} if table == "e2e.keyless" else {})} for table in COLUMNS],
+            "tables": [{"name": table, "overwriteExisting": table in overwrite, "insertTimeColumn": INSERT_TIME.get(table, "__insertTime")} for table in COLUMNS],
             "profiles": {"test": {"parallelChunks": 3, "sourceThreads": 2, "syncEvery": "1s", "checks": "NONE"},
                          "slow": {"parallelChunks": 3, "sourceThreads": 1, "syncEvery": "1s", "checks": "NONE", "maxMBps": 1},
                          "rare": {"parallelChunks": 3, "sourceThreads": 2, "syncEvery": "1h", "checks": "NONE"},
@@ -81,11 +91,13 @@ try:
     destination.query(f"CREATE TABLE e2e.mapped (c Float64, extra String DEFAULT 'x', a UInt64, b String, {insert_time}, timestamp DateTime) ENGINE = MergeTree ORDER BY (a, timestamp)")
     for server in (source, destination):
         server.query(f"CREATE TABLE e2e.occupied (timestamp DateTime, {insert_time}, id UInt64) ENGINE = MergeTree ORDER BY timestamp")
-    destination.query("INSERT INTO e2e.occupied (timestamp, id) SELECT now(), number FROM numbers(777)")
+    destination.query("INSERT INTO e2e.occupied SELECT now(), if(number = 0, toDateTime64('2200-05-01 00:00:00', 6), now64()), number FROM numbers(777)")
     source.query("SYSTEM STOP MERGES e2e.expiring")  # keeps the expired rows on this side
     insert("e2e.big", 300_000, 20 * DAY), insert("e2e.small", 50_000, 5 * DAY), insert("e2e.expiring", 60_000, 4 * 3600)
     insert("e2e.by_day", 200_000, 40 * DAY), insert("e2e.keyless", 30_000), insert("e2e.mapped", 90_000, 10 * DAY), insert("e2e.occupied", 5_000)
     insert("e2e.same_time", 200_000, 6000)
+    for table in ("e2e.big", "e2e.small", "e2e.by_day", "e2e.keyless"):
+        insert_misdated(table)
 
     print("--- Dry run")
     dry_run = replicator.run("--check")
@@ -189,6 +201,35 @@ try:
     check("comparing contents repairs changed values", result["different"] == 1 and result["unresolved"] == 0 and all_same(["e2e.big"]), result)
     result = compare_now("e2e.small", "FULL")
     check("small tables are repaired, too", result["different"] > 0 and result["unresolved"] == 0 and all_same(["e2e.small"]), result)
+
+    print("--- Wrong insert times")
+    for table in ("e2e.big", "e2e.small"):
+        insert_misdated(table)
+        result, warnings = compare_now(table, "COUNTS"), replicator.table(table)["warnings"]
+        check(f"rows with a wrong insert time are found by a check, and {table} shows a warning", result["unresolved"] == 0 and all_same([table])
+              and len(warnings) == 1 and "60 rows on the source have a wrong __insertTime" in warnings[0], (result, warnings))
+    # Rows dated in the future are on the destination before their time. When it comes, they must neither be copied twice
+    # nor get lost. The source has them in parts that are too old to be read for new rows, and in others that are not.
+    replicator.stop()
+    now = int(source.query("SELECT toUnixTimestamp64Micro(now64(6))"))
+    passed, coming = now, now + 12_000_000
+
+    def insert_ahead(*servers):
+        for server in servers:
+            server.query(f"""INSERT INTO e2e.same_time SELECT toDateTime({now // 1_000_000} - number),
+                fromUnixTimestamp64Micro(toInt64(if(number % 2, {passed}, {coming}))), 1 FROM numbers(1000)""")
+
+    insert_ahead(source, destination)
+    source.query("DETACH TABLE e2e.same_time")
+    for part in glob.glob(source.dir + "/data/store/*/*/all_*"):
+        os.utime(part, (time.time() - DAY, time.time() - DAY))
+    source.query("ATTACH TABLE e2e.same_time"), source.query("SYSTEM STOP MERGES e2e.same_time")
+    insert_ahead(source, destination), insert_ahead(source)
+    replicator.start()
+    replicator.wait_for("the time of these rows", lambda s: int(destination.query("SELECT max(inserted_to) FROM replicator.chunks WHERE table = 'e2e.same_time'")) > coming)
+    replicator.wait_until_quiet()
+    check("rows that were copied ahead of their time are neither doubled nor lost when it comes", all_same(["e2e.same_time"]))
+    source.query("SYSTEM START MERGES e2e.same_time")
 
     print("--- TTL")
     destination.query("OPTIMIZE TABLE e2e.expiring FINAL")

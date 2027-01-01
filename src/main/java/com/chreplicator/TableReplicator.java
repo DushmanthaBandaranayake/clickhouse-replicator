@@ -29,7 +29,8 @@ import java.util.stream.Collectors;
  * <p>Every source row belongs to exactly one chunk. The first plan covers all rows inserted before a cut-off, and each
  * later one covers the rows inserted between the previous cut-off and a new one. A chunk goes to a staging table, is
  * counted there, and is then moved into the destination table. If that last step is interrupted, the chunk's rows are
- * removed from the destination and the chunk is copied again.
+ * removed from the destination and the chunk is copied again. Rows whose insert time is wrong are not in any later plan;
+ * a check finds them.
  */
 final class TableReplicator {
 
@@ -37,6 +38,8 @@ final class TableReplicator {
     private static final long DAY = 24 * HOUR;
     /** The clock may have been set back a little since a part was written. */
     private static final long CLOCK_MARGIN_SECONDS = 60;
+    /** An insert time that lies further ahead than this is wrong: no clock or time zone is that far off. In microseconds. */
+    private static final long FUTURE = DAY * 1_000_000;
     private static final DateTimeFormatter SUFFIX = DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneOffset.UTC);
     private static final String UPDATE_NUMBER = "toUInt64OrZero(extract(mutation_id, '[0-9]+'))";
 
@@ -74,6 +77,13 @@ final class TableReplicator {
     private volatile boolean checking;
     private volatile long checkRetryAt;
     private volatile int checkFailures;
+    /** Rows on the source whose insert time lies in the future, as counted by the last check of this run. */
+    private volatile long futureRows;
+    /**
+     * Rows dated in the future are copied ahead of their time, and must not be copied a second time when it comes. None of
+     * those on the destination has an insert time between the end of the last plan and this one. Zero if that is not known.
+     */
+    private volatile long nothingAheadUntil;
     /** A plan that may or may not have reached the ledger. It is saved again, as a new one would cover the same rows twice. */
     private volatile List<Chunk> unsavedPlan;
 
@@ -209,7 +219,33 @@ final class TableReplicator {
 
     /** Rows inserted after this are left for the next time, as inserts that began earlier may still be running. */
     private long cutOff() {
-        return source.number("SELECT toUnixTimestamp64Micro(now64(6))") - config.safetyLag().toNanos() / 1000;
+        return sourceClock() - config.safetyLag().toNanos() / 1000;
+    }
+
+    private long sourceClock() {
+        return source.number("SELECT toUnixTimestamp64Micro(now64(6))");
+    }
+
+    /**
+     * Adds the rows whose insert time lies in the future, for example in the year 2200. New rows are found by their insert
+     * time, so these would be missing until that day. Correct rows must never be among them, so the limit moves on with
+     * the clock and is not saved with a chunk.
+     */
+    private Slice withFutureRows(Slice slice) {
+        return slice.insertedFrom() == null ? slice.withFutureRows(sourceClock() + FUTURE) : slice;
+    }
+
+    /** Looks for rows on the destination that are dated after everything copied so far. Reads one column, about twice a day. */
+    private long findNothingAheadUntil(long copied) {
+        // Rows that are copied ahead from now on are dated later than this, even if their chunk was begun hours ago.
+        long later = sourceClock() + FUTURE / 2;
+        Long first = pair.firstInsert(destination, copied);
+        return first == null ? later : Math.min(first, later);
+    }
+
+    /** Whether the destination already has rows of a chunk of new rows, because they were dated in the future. */
+    private boolean copiedAhead(Chunk chunk) {
+        return chunk.kind == Kind.LIVE && chunk.slice.insertedTo() > nothingAheadUntil && isOnDestination(chunk.slice);
     }
 
     private void plan(Kind kind, Long insertedFrom, long insertedTo) {
@@ -227,7 +263,7 @@ final class TableReplicator {
 
     private List<Chunk> split(Kind kind, Slice slice) {
         String group = pair.timeColumn == null ? "0" : pair.bucket(60);
-        List<Bucket> buckets = source.query("SELECT " + group + " AS start, count()" + pair.rows(slice, skipOldParts(slice))
+        List<Bucket> buckets = source.query("SELECT " + group + " AS start, count()" + pair.rows(withFutureRows(slice), skipOldParts(slice))
                         + " GROUP BY start ORDER BY start", copier.sourceLoad()).stream()
                 .map(row -> new Bucket(row.number(0), row.number(1))).toList();
         long batch = ledger.nextVersion();
@@ -272,13 +308,18 @@ final class TableReplicator {
     void sync() {
         long update = readLatestUpdate();
         long from;
+        long complete;
         synchronized (this) {
             latestUpdate = update;
             latestUpdateIsNews = true;
             from = copiedUpTo;
+            complete = newestCompleteInsert();
         }
         long to = cutOff();
         if (to > from) {
+            if (to > nothingAheadUntil) {
+                nothingAheadUntil = findNothingAheadUntil(complete);
+            }
             plan(Kind.LIVE, from, to);
         }
         sourceRows = countSourceRows();
@@ -323,19 +364,21 @@ final class TableReplicator {
             chunk.step = "waiting for merges on the destination";
             waitForMerges(transfer);
             chunk.step = "copying";
-            long rows = copier.copy(pair, chunk.slice, skipOldParts(chunk.slice), staging, transfer);
+            Slice slice = withFutureRows(chunk.slice);
+            boolean mayBeThere = chunk.kind == Kind.REPAIR || chunk.status == Status.PUBLISHING || copiedAhead(chunk);
+            // What is removed from the destination has to be copied completely, whatever part of the source table it is in.
+            long rows = copier.copy(pair, slice, mayBeThere ? "1" : skipOldParts(chunk.slice), staging, transfer);
             chunk.step = "publishing";
-            publish(chunk, staging, rows, transfer.bytes());
+            publish(chunk, slice, mayBeThere, staging, rows, transfer.bytes());
         });
         finished(chunk);
     }
 
-    private void publish(Chunk chunk, Staging staging, long rows, long bytes) {
-        boolean mayBeThere = chunk.kind == Kind.REPAIR || chunk.status == Status.PUBLISHING;
+    private void publish(Chunk chunk, Slice slice, boolean mayBeThere, Staging staging, long rows, long bytes) {
         chunk.status = Status.PUBLISHING;
         ledger.save(name, chunk);
-        if (mayBeThere) {
-            deleteFromDestination(chunk.slice);
+        if (mayBeThere && isOnDestination(slice)) {
+            destination.execute("DELETE FROM " + name.sql() + " WHERE " + pair.condition(slice), Map.of("mutations_sync", "1"));
         }
         publishing.lock();
         try {
@@ -349,10 +392,8 @@ final class TableReplicator {
         chunk.status = Status.DONE;
     }
 
-    private void deleteFromDestination(Slice slice) {
-        if (destination.number("SELECT count()" + pair.rows(slice)) > 0) {
-            destination.execute("DELETE FROM " + name.sql() + " WHERE " + pair.condition(slice), Map.of("mutations_sync", "1"));
-        }
+    private boolean isOnDestination(Slice slice) {
+        return destination.number("SELECT count()" + pair.rows(slice)) > 0;
     }
 
     /** Too many small parts slow down reads, so the destination gets time to merge them. */
@@ -559,7 +600,7 @@ final class TableReplicator {
             if (upTo == null) {
                 return null;
             }
-            Slice all = new Slice(null, null, null, upTo);
+            Slice all = withFutureRows(new Slice(null, null, null, upTo));
             Comparison found = copier.compare(pair, all, TablePair.partitionColumn(), true);
             long unresolved = 0;
             if (!found.different().isEmpty()) {
@@ -570,8 +611,9 @@ final class TableReplicator {
                     }
                     staging.clear();
                 });
-                unresolved = copier.compare(pair, all, TablePair.partitionColumn(), true).different().size();
+                unresolved = copier.compare(pair, all.withoutFutureRows(), TablePair.partitionColumn(), true).different().size();
             }
+            noteFutureRows(found.futureRows());
             return new Ledger.Check("FULL", Instant.now().getEpochSecond(), update, found.rows(), found.different().size(), unresolved, found.extraRows());
         } finally {
             publishing.unlock();
@@ -587,20 +629,23 @@ final class TableReplicator {
         long width = pair.bucketSeconds(HOUR);
         long rows = 0;
         long extraRows = 0;
+        long future = 0;
         List<Bucket> different = new ArrayList<>();
         // A full comparison reads every column, so it goes day by day to keep each query short.
-        List<Slice> days = full ? copier.intervals(pair, all, DAY).stream().map(day -> all.withTime(day, day + DAY)).toList() : List.of(all);
+        List<Slice> days = full ? copier.intervals(pair, withFutureRows(all), DAY).stream().map(day -> all.withTime(day, day + DAY)).toList() : List.of(all);
         for (Slice day : days) {
             if (schedule.isPaused() || !requested && schedule.active().checks().compareTo(full ? Checks.FULL : Checks.COUNTS) < 0) {
                 events.info(name, "Check stopped at %s; it will start again when it is allowed to", schedule.isPaused() ? "your request" : "the change of load profile");
                 return null;
             }
-            Comparison found = copier.compare(pair, day, pair.bucket(HOUR), full);
+            Comparison found = copier.compare(pair, withFutureRows(day), pair.bucket(HOUR), full);
             rows += found.rows();
             extraRows += found.extraRows();
+            future += found.futureRows();
             found.different().forEach((hour, size) -> different.add(new Bucket(Long.parseLong(hour), size)));
         }
         different.sort(Comparator.comparingLong(Bucket::start));
+        noteFutureRows(future);
 
         long unresolved = 0;
         List<Chunk> repairs = planRepairs(Planner.join(all, different, width, config.chunkRows()));
@@ -615,6 +660,14 @@ final class TableReplicator {
         }
         long covered = full ? update : 0;
         return new Ledger.Check(full ? "FULL" : "COUNTS", Instant.now().getEpochSecond(), covered, rows, different.size(), unresolved, extraRows);
+    }
+
+    private void noteFutureRows(long rows) {
+        boolean news = rows != futureRows;
+        futureRows = rows;
+        if (news && rows > 0) {
+            events.warn(name, "%s", futureRowsWarning());
+        }
     }
 
     private List<Chunk> planRepairs(List<Part> parts) {
@@ -680,7 +733,20 @@ final class TableReplicator {
         String shown = problem != null ? problem : failure;
         Long lag = ready ? lagSeconds() : null;
         return new View(name.toString(), state(shown), shown, lag, lag != null && lag > config.maxLag().toSeconds(), sourceRows, rowsCopied,
-                initialRows, initialRowsDone, open.size(), active, last, ready && updatesPending(), pair == null ? List.of() : pair.warnings);
+                initialRows, initialRowsDone, open.size(), active, last, ready && updatesPending(), pair == null ? List.of() : warnings());
+    }
+
+    private List<String> warnings() {
+        List<String> warnings = new ArrayList<>(pair.warnings);
+        if (futureRows > 0) {
+            warnings.add(futureRowsWarning());
+        }
+        return warnings;
+    }
+
+    private String futureRowsWarning() {
+        return "%,d rows on the source have a wrong %s, which lies in the future. They are copied, too, but further rows like these only arrive with the next check."
+                .formatted(futureRows, pair.insertColumn.name());
     }
 
     private String state(String shownProblem) {

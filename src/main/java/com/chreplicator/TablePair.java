@@ -85,11 +85,19 @@ final class TablePair {
      * never newer than its original, so the newest row has to be on the source.
      */
     void requireNewerSource(ClickHouse sourceServer, ClickHouse destinationServer) {
-        String newest = "SELECT toUnixTimestamp64Micro(toDateTime64(max(" + insertColumn.sql() + "), 6)) FROM " + name.sql();
+        String newest = "SELECT toUnixTimestamp64Micro(toDateTime64(max(" + insertColumn.sql() + "), 6)) FROM " + name.sql()
+                + " WHERE " + insertColumn.sql() + " < now()";  // a wrong time in the future says nothing about the age of a table
         if (destinationServer.number(newest) >= sourceServer.query(newest, Map.of("max_threads", "2")).getFirst().number(0)) {
             throw new SetupException("The rows in the destination table are as new as those on the source, or newer. Are source and destination "
                     + "mixed up in application.yml? If they are right, empty the destination table yourself.");
         }
+    }
+
+    /** The lowest insert time from the given one on, in microseconds; null if there is none. */
+    Long firstInsert(ClickHouse server, long from) {
+        var row = server.query("SELECT count(), toUnixTimestamp64Micro(toDateTime64(min(" + insertColumn.sql() + "), 6))"
+                + rows(new Slice(null, null, from, null))).getFirst();
+        return row.number(0) == 0 ? null : row.number(1);
     }
 
     private static void requireMergeTree(TableInfo table, String side) {
@@ -189,7 +197,12 @@ final class TablePair {
         if (slice.insertedTo() != null) {
             conditions.add(insertColumn.sql() + " < fromUnixTimestamp64Micro(" + slice.insertedTo() + ")");
         }
-        return conditions;
+        return slice.hasGap() ? List.of("(" + String.join(" OR ", conditions) + ")") : conditions;
+    }
+
+    /** Counts those rows of a slice whose insert time lies in the future. */
+    String countFutureRows(Slice slice) {
+        return slice.hasGap() ? "countIf(" + insertColumn.sql() + " >= fromUnixTimestamp64Micro(" + slice.insertedFrom() + "))" : "0";
     }
 
     private List<String> timeConditions(Slice slice) {

@@ -171,6 +171,16 @@ If the replicator dies while a chunk is being moved, the next run removes that c
 | up to `smallTableRows` | after the update has finished, with the next sync |
 | larger | with the next full check: at the weekend, or when you press "Contents" on the dashboard |
 
+**Wrong insert times.** A row is copied with whatever `__insertTime` it has. But as new rows are found by that time, a row with a wrong one arrives later:
+
+| `__insertTime` | When the row arrives |
+|---|---|
+| long ago, like 1970 | with the next check |
+| more than a day ahead, like the year 2200 | with the next check; the dashboard shows how many such rows there are |
+| less than a day ahead | when that time has come, or with the first check after it |
+
+With the default settings there is a check at least every 12 hours, once the initial copy is finished. The initial copy itself includes all of these rows except for the last kind. Text that is no date, such as `5-2200`, cannot be in the column, as ClickHouse refuses to insert it.
+
 ## Operation
 
 **Monitoring.** Prometheus metrics are at `/actuator/prometheus`, a health check at `/actuator/health`. Useful alerts:

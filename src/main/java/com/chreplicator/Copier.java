@@ -25,8 +25,9 @@ final class Copier {
      * @param rows      rows on the source
      * @param different groups that the source has but the destination lacks or holds with other rows; with their size
      * @param extraRows rows in groups that are empty on the source
+     * @param futureRows rows on the source whose insert time lies in the future
      */
-    record Comparison(long rows, Map<String, Long> different, long extraRows) {
+    record Comparison(long rows, Map<String, Long> different, long extraRows, long futureRows) {
     }
 
     private final ClickHouse source;
@@ -45,7 +46,9 @@ final class Copier {
     }
 
     /**
-     * Fills the staging table with the rows of a slice that meet the condition, and proves that all of them arrived.
+     * Fills the staging table with the rows of a slice that meet the condition, and proves that all of them arrived. This
+     * leaves aside the rows with an insert time in the future, as more of them may have been added in the meantime. Whether
+     * all of those are there is for the next check to tell.
      *
      * @return the number of rows in the staging table
      */
@@ -54,8 +57,9 @@ final class Copier {
         source.stream(pair.select(pair.rows(slice, condition)), sourceLoad(), destination, pair.insertInto(staging.sql), Map.of(), transfer);
 
         String lasting = lasting(pair);
-        long expected = source.query("SELECT count()" + pair.rows(slice, condition, lasting), sourceLoad()).getFirst().number(0);
-        var arrived = destination.query("SELECT countIf(" + lasting + "), count() FROM " + staging.sql).getFirst();
+        Slice settled = slice.withoutFutureRows();
+        long expected = source.query("SELECT count()" + pair.rows(settled, condition, lasting), sourceLoad()).getFirst().number(0);
+        var arrived = destination.query("SELECT countIf(" + pair.condition(settled) + " AND " + lasting + "), count() FROM " + staging.sql).getFirst();
         if (arrived.number(0) != expected) {
             throw new IllegalStateException("The source has %,d of these rows, but %,d arrived.".formatted(expected, arrived.number(0)));
         }
@@ -64,10 +68,11 @@ final class Copier {
 
     /** Compares rows group by group; by number only, or also by content. */
     Comparison compare(TablePair pair, Slice slice, String group, boolean checksums) {
-        String query = "SELECT " + group + " AS group_key, count(), " + (checksums ? pair.checksum() : "0")
+        String query = "SELECT " + group + " AS group_key, count(), " + (checksums ? pair.checksum() : "0") + ", " + pair.countFutureRows(slice)
                 + pair.rows(slice, lasting(pair)) + " GROUP BY group_key";
         var there = CompletableFuture.supplyAsync(() -> sums(destination.query(query)), THREADS);
-        Map<String, Sum> onSource = sums(source.query(query, sourceLoad()));
+        List<ClickHouse.Row> groups = source.query(query, sourceLoad());
+        Map<String, Sum> onSource = sums(groups);
         Map<String, Sum> onDestination;
         try {
             onDestination = there.join();
@@ -81,7 +86,8 @@ final class Copier {
             }
         });
         long extra = onDestination.entrySet().stream().filter(e -> !onSource.containsKey(e.getKey())).mapToLong(e -> e.getValue().rows()).sum();
-        return new Comparison(onSource.values().stream().mapToLong(Sum::rows).sum(), different, extra);
+        long future = groups.stream().mapToLong(row -> row.number(3)).sum();
+        return new Comparison(onSource.values().stream().mapToLong(Sum::rows).sum(), different, extra, future);
     }
 
     /** Start of every interval of this length that has rows on either server. */

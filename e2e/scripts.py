@@ -5,7 +5,7 @@ starts while it cannot reach one.
 
     python3 e2e/scripts.py
 """
-import argparse, os, pty, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, os, pty, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -27,6 +27,7 @@ replicator:
 work = tempfile.mkdtemp(prefix="replicator-e2e-")
 home, tools = os.path.join(work, "a folder (1)"), os.path.join(work, "tools")
 jar, pid_file, log = os.path.join(home, "clickhouse-replicator.jar"), os.path.join(home, "replicator.pid"), os.path.join(home, "logs", "replicator.log")
+own_java = os.path.join(home, "jre", "bin", "java")
 START, STOP = "startup-ch-replicator.sh", "shutdown-ch-replicator.sh"
 failed = []
 
@@ -37,9 +38,9 @@ def check(what, ok, detail=""):
         failed.append(what)
 
 
-def run(script, shell="sh", **environment):
+def run(script, *options, shell="sh", **environment):
     """Runs it from another directory. Hangs if the replicator keeps the output open, as ssh would."""
-    result = subprocess.run([shell, os.path.join(home, script)], cwd="/", env={**os.environ, **environment}, text=True,
+    result = subprocess.run([shell, os.path.join(home, script), *options], cwd="/", env={**os.environ, **environment}, text=True,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
     return result.returncode, result.stdout
 
@@ -93,8 +94,14 @@ try:
     shutil.copy(args.jar, jar)
     refused("no application.yml", "application.yml is missing", "deploy/application.example.yml")
     write(f"{home}/application.yml", CONFIG)
-    write(f"{tools}/old/bin/java", "#!/bin/sh\necho 'openjdk version \"17.0.9\" 2023-10-17' >&2\n", 0o755)
-    refused("only an old Java", "Java 21 or newer was not found", JAVA_HOME=f"{tools}/old", PATH=f"{tools}/old/bin:" + os.environ["PATH"])
+    write(f"{tools}/old/bin/java", "#!/bin/sh\necho 'openjdk version \"11.0.33.1\" 2026-11-17 LTS' >&2\n", 0o755)
+    old_java = {"JAVA_HOME": f"{tools}/old", "PATH": f"{tools}/old/bin:" + os.environ["PATH"]}
+    refused("only an old Java", "needs Java 21 or newer, but this server only has Java 11.0.33.1", "jre", **old_java)
+    write(own_java, "\x7fELF for another kind of processor\n", 0o755)
+    refused("a Java of its own that does not fit the server", "The Java in the folder jre does not work here", "only has Java 11.0.33.1", **old_java)
+    shutil.rmtree(f"{home}/jre")
+    code, output = run(START, "--chekc")
+    check("an unknown option", code == 1 and "Usage: " in output and not replicators(), (code, output))
     write(f"{home}/application.yml", CONFIG + "  safetyLga: 1h\n")
     refused("a setting that does not exist", "There is no setting replicator.safetylga")
     write(f"{home}/application.yml", CONFIG.replace("  port", "\tport"))
@@ -119,6 +126,24 @@ try:
     check("a second stop changes nothing", code == 0 and "not running" in output, (code, output))
     check("everything is in one log", os.path.getsize(f"{home}/logs/console.log") < 10_000 and "could not connect" in open(log).read())
 
+    print("--- A Java of its own")
+    write(own_java, f"#!/bin/sh\necho used >>'{work}/used'\nexec '{shutil.which('java')}' \"$@\"\n")  # not executable, as if Windows had unpacked it
+    code, output = run(START, **old_java)
+    check("the one in the folder jre is used, whatever else is installed", code == 0 and os.path.exists(f"{work}/used") and len(replicators()) == 1 and dashboard(), (code, output))
+    first = replicators()
+    os.remove(f"{work}/used")
+    code, output = run(START, "--check", **old_java)
+    check("a dry run uses it, too, and does not disturb the replicator", code == 1 and output.startswith("\nFAILED  Connection to the source (http://127.0.0.1:1) failed")
+          and os.path.exists(f"{work}/used") and replicators() == first and dashboard(), (code, output))
+    run(STOP)
+    os.remove(f"{work}/used")
+    with open(os.path.join(ROOT, "deploy", "clickhouse-replicator.service")) as f:
+        unit = dict(re.findall(r"^(Environment=PATH|ExecStart)=(.*)", f.read().replace("/opt/clickhouse-replicator", home), re.M))
+    result = subprocess.run([*unit["ExecStart"].split(), "--check"], cwd=home, env={"PATH": unit["Environment=PATH"]}, capture_output=True, text=True, timeout=60)
+    check("so does the service", "FAILED  Connection to the source" in result.stdout and os.path.exists(f"{work}/used"), result)
+    shutil.rmtree(f"{home}/jre")
+
+    print("--- Three starts at once")
     together = [subprocess.Popen([f"{home}/{START}"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(3)]
     outputs = sorted(process.communicate(timeout=90)[0] for process in together)
     check("three starts at once lead to one replicator", [recorded()] == list(map(str, replicators())) and "is running" in outputs[0]

@@ -62,7 +62,8 @@ DAY = 86400
 
 
 def all_same(tables):
-    return all([lab.same(table, SAME.get(table, "*"), "toDateTime(timestamp) + toIntervalHour(3) > now() + 60" if table == "e2e.expiring" else "1") for table in tables])
+    lasting = f"timestamp + toIntervalHour(3) > toDateTime({int(time.time()) + 60})"  # not now(), which would be later on the second server
+    return all([lab.same(table, SAME.get(table, "*"), lasting if table == "e2e.expiring" else "1") for table in tables])
 
 
 def configuration(overwrite=()):

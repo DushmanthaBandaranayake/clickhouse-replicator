@@ -1,6 +1,8 @@
 #!/bin/sh
 # Starts the ClickHouse replicator in the background, where it keeps running after you log out.
 # Stop it with shutdown-ch-replicator.sh.
+#
+# startup-ch-replicator.sh --check changes nothing. It only reports whether the tables can be replicated.
 
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 log=logs/replicator.log         # a new file every day, old ones are compressed and kept for 30 days
@@ -20,6 +22,34 @@ is_service() {
     [ "$(systemctl show -p WorkingDirectory clickhouse-replicator | cut -d= -f2-)" -ef "$PWD" ]
 }
 
+require_files() {
+    [ -f clickhouse-replicator.jar ] || fail "$PWD/clickhouse-replicator.jar is missing."
+    [ -f application.yml ] || fail "$PWD/application.yml is missing. Copy deploy/application.example.yml to it and fill it in."
+    [ -r application.yml ] || fail "You may not read application.yml. Run this script as its owner, $(stat -c %U application.yml)."
+}
+
+# Sets $java to the Java in the folder jre if there is one, otherwise to an installed one. An old one does not do.
+find_java() {
+    own=$PWD/jre/bin/java
+    [ ! -f "$own" ] || [ -x "$own" ] || chmod +x jre/bin/*      # the permission gets lost if Windows unpacks the zip file
+    found="none was found"
+    for java in "$own" "$JAVA_HOME/bin/java" java; do
+        version=$("$java" -version 2>&1 | sed -n 's/.* version "\([^"]*\)".*/\1/p')
+        major=${version%%[!0-9]*}
+        [ "${major:-0}" -lt 21 ] || return 0
+        [ -z "$version" ] || found="this server only has Java $version"
+    done
+    [ ! -f "$own" ] || echo "The Java in the folder jre does not work here: $("$own" -version 2>&1 | head -n 3)" >&2
+    fail "The replicator needs Java 21 or newer, but $found. It can have its own Java in the folder jre, see README.md."
+}
+
+if [ "$*" = --check ]; then
+    require_files
+    find_java
+    exec "$java" -jar clickhouse-replicator.jar --check --logging.level.root=WARN
+fi
+[ $# -eq 0 ] || fail "Usage: $0 [--check]"
+
 if is_service; then
     echo "The replicator is already running as a service."
     exit 0
@@ -33,20 +63,8 @@ if ! flock -n 9; then
     exit 0
 fi
 
-[ -f clickhouse-replicator.jar ] || fail "$PWD/clickhouse-replicator.jar is missing."
-[ -f application.yml ] || fail "$PWD/application.yml is missing. Copy deploy/application.example.yml to it and fill it in."
-[ -r application.yml ] || fail "You may not read application.yml. Run this script as its owner, $(stat -c %U application.yml)."
-
-java=
-for candidate in "$JAVA_HOME/bin/java" java; do
-    version=$("$candidate" -version 2>&1 | sed -n 's/.* version "\([0-9]*\).*/\1/p')
-    if [ "${version:-0}" -ge 21 ]; then
-        java=$candidate
-        break
-    fi
-done
-[ -n "$java" ] || fail "Java 21 or newer was not found. Install it, or set JAVA_HOME to the directory it is in."
-
+require_files
+find_java
 mkdir -p logs && touch "$log" "$console" || exit 1
 log_size=$(stat -c %s "$log")
 console_size=$(stat -c %s "$console")

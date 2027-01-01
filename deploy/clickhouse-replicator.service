@@ -8,7 +8,9 @@ After=network-online.target clickhouse-server.service
 User=clickhouse-replicator
 # application.yml is read from this directory
 WorkingDirectory=/opt/clickhouse-replicator
-ExecStart=/usr/bin/java -Xmx1g -XX:+ExitOnOutOfMemoryError -jar clickhouse-replicator.jar
+# The Java in the folder jre if there is one, otherwise the installed one
+Environment=PATH=/opt/clickhouse-replicator/jre/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env java -Xmx1g -XX:+ExitOnOutOfMemoryError -jar clickhouse-replicator.jar
 Restart=always
 RestartSec=10
 # 143 is how Java ends after a normal stop

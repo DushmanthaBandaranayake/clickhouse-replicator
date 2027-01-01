@@ -11,5 +11,6 @@ application.yml
 logs/
 replicator.pid
 
-# The built program; it is only in the zip file
+# The built program and a Java runtime for it; these are only in the zip file
 *.jar
+jre/

@@ -24,7 +24,7 @@ On the **destination**, the replicator makes its tables equal to the source, so 
 
 Run it **on the destination server**. The source then only answers read queries, which the load profiles limit, and the data crosses the network once. Nothing has to be installed on the source.
 
-The destination server needs Java 21 and must reach the HTTP port of the source (8123 by default). The replicator itself costs little there, because it passes on compressed blocks without unpacking them: about half a CPU core while it copies 200 MB/s, next to nothing in between, and 0.5 to 1 GB of memory. Any other machine that reaches both servers works as well, but then all data passes through its network, too.
+The destination server must reach the HTTP port of the source (8123 by default). The replicator itself costs little there, because it passes on compressed blocks without unpacking them: about half a CPU core while it copies 200 MB/s, next to nothing in between, and 0.5 to 1 GB of memory. Any other machine that reaches both servers works as well, but then all data passes through its network, too.
 
 ## Quick start
 
@@ -54,7 +54,7 @@ If ClickHouse refuses `CREATE USER`, your own user lacks the right to manage use
 
 ### 2. Install
 
-The server needs Java 21 or newer; check with `java -version`. Put this folder on it, for example as `/opt/clickhouse-replicator`:
+Put this folder on the server, for example as `/opt/clickhouse-replicator`:
 
 ```bash
 cd /opt/clickhouse-replicator
@@ -66,13 +66,23 @@ Edit `application.yml`: the source's address, the passwords and the list of tabl
 
 If `clickhouse-replicator.jar` is not in the folder, build it with `mvn package` and copy it there from `target/`.
 
+**Java.** The replicator needs Java 21 or newer. If the server has an older one, such as Java 11, leave that as it is and give the replicator its own, in the folder `jre`. The scripts and the service use the Java in this folder if there is one, and nothing else on the server notices it. If the folder is missing, download a Java 21 runtime (JRE) for Linux as a `.tar.gz` file, for example from [adoptium.net](https://adoptium.net/temurin/releases/?version=21&os=linux&package=jre), and unpack it:
+
+```bash
+mkdir jre
+tar -xzf OpenJDK21U-jre_*.tar.gz -C jre --strip-components=1
+jre/bin/java -version
+```
+
+System updates do not reach this Java. To update it, stop the replicator and replace the folder.
+
 ### 3. Do a dry run
 
 ```bash
-java -jar clickhouse-replicator.jar --check
+./startup-ch-replicator.sh --check
 ```
 
-This changes nothing. It reports for each table whether it can be replicated, and what would happen on the first run.
+This changes nothing. It reports for each table whether it can be replicated, and what would happen on the first run. If Linux answers "Permission denied", run `chmod +x *.sh` once.
 
 **If a destination table is missing**, it is created with the definition of the source. For a different one (sort key, column types, storage policy and so on), create the table yourself first. Columns are matched by name, and `--check` lists the ones that differ. A column with another type is converted, but left out of checksums. Only `__insertTime`, the date/time column by which the table is cut into chunks, and the columns used in the TTL need the same type on both sides.
 
@@ -85,7 +95,7 @@ This changes nothing. It reports for each table whether it can be replicated, an
 ./shutdown-ch-replicator.sh     # the next start continues where this one stopped
 ```
 
-If it cannot start, the script says why. The log is `logs/replicator.log`. If Linux answers "Permission denied", run `chmod +x *.sh` once.
+If it cannot start, the script says why. The log is `logs/replicator.log`.
 
 After a reboot or a crash you have to start it again. To have Linux do that, [run it as a service](#run-it-as-a-service).
 
@@ -117,7 +127,7 @@ sudo systemctl enable --now clickhouse-replicator
 journalctl -u clickhouse-replicator -f
 ```
 
-Change the service file first if the folder is not `/opt/clickhouse-replicator` or `java` is not at `/usr/bin/java`. From then on, use `sudo systemctl start clickhouse-replicator` and `stop` in place of the two scripts.
+Change the service file first if the folder is not `/opt/clickhouse-replicator`. From then on, use `sudo systemctl start clickhouse-replicator` and `stop` in place of the two scripts.
 
 ## Load profiles
 
